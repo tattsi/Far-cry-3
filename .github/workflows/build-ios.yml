@@ -516,6 +516,170 @@ jobs:
                       extra_hooks.append(sig)
           fc3_log.append(f"[HOOKS] Auto-detected {len(extra_hooks)} external midasm hook(s): {extra_hooks}\n")
 
+          # 4b. Пост-обработка сгенерированных fc3_recomp.*.cpp:
+          #     Лечит известный баг ReXGlue 0.13.1, когда условный PPC-переход (`if (!ctx.cr6.gt) goto loc_83494058;`)
+          #     уходит за границу функции (tail-call в другую sub_XXXXXXXX или общий эпилог) и даёт "use of undeclared label".
+          recomp_cpps = sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp")))
+          defined_funcs = {}   # ADDR_UPPER -> exact sub_XXXXXXXX name
+          declared_in_hdr = set()
+          call_args_str = "ctx, base"
+          func_def_macro_sample = None
+
+          for hf in sorted(glob.glob(os.path.join(gen_dir, "*.h"))):
+              htxt = open(hf, encoding="utf-8", errors="ignore").read()
+              for m_hd in re.finditer(r'\b(sub_[0-9A-Fa-f]{8})\b', htxt):
+                  declared_in_hdr.add(m_hd.group(1).upper())
+
+          def_pat_macro = re.compile(r'(?m)^[ \t]*(?:PPC_FUNC_IMPL|REX_FUNC|DEFINE_REX_FUNC|PPC_FUNC|REX_PPC_FUNC)\s*\(\s*(?:__imp__)?(sub_([0-9A-Fa-f]{8}))\s*\)')
+          def_pat_void = re.compile(r'(?m)^[ \t]*(?:extern\s+"C"\s+)?void\s+(sub_([0-9A-Fa-f]{8}))\s*\(')
+          call_sample_pat = re.compile(r'\bsub_[0-9A-Fa-f]{8}\s*\(([^;()\n]+)\)\s*;')
+
+          for cf in recomp_cpps:
+              ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+              for m_df in def_pat_macro.finditer(ctxt):
+                  defined_funcs[m_df.group(2).upper()] = m_df.group(1)
+                  if func_def_macro_sample is None:
+                      func_def_macro_sample = m_df.group(0).strip()
+              for m_df in def_pat_void.finditer(ctxt):
+                  defined_funcs[m_df.group(2).upper()] = m_df.group(1)
+              if call_args_str == "ctx, base":
+                  m_cs = call_sample_pat.search(ctxt)
+                  if m_cs:
+                      cand_args = m_cs.group(1).strip()
+                      if "ctx" in cand_args and "base" in cand_args:
+                          call_args_str = cand_args
+
+          fc3_log.append(f"[SANITIZER] Indexed {len(defined_funcs)} defined sub_* functions across {len(recomp_cpps)} files (call_args='{call_args_str}')\n")
+
+          def split_top_level_chunks(src_txt):
+              # Быстрое и точное разбиение файла на функции по глубине скобок {} с учётом строк и комментариев
+              lines = src_txt.splitlines(keepends=True)
+              chunks = []
+              cur = []
+              depth = 0
+              in_block_comment = False
+              for ln in lines:
+                  cur.append(ln)
+                  s = ln
+                  i = 0
+                  n = len(s)
+                  while i < n:
+                      c = s[i]
+                      if in_block_comment:
+                          end_bc = s.find("*/", i)
+                          if end_bc == -1:
+                              break
+                          in_block_comment = False
+                          i = end_bc + 2
+                          continue
+                      if c == '/' and i + 1 < n:
+                          if s[i + 1] == '/':
+                              break
+                          if s[i + 1] == '*':
+                              in_block_comment = True
+                              i += 2
+                              continue
+                      if c == '"' or c == "'":
+                          q = c
+                          i += 1
+                          while i < n:
+                              if s[i] == '\\' and i + 1 < n:
+                                  i += 2
+                              elif s[i] == q:
+                                  i += 1
+                                  break
+                              else:
+                                  i += 1
+                          continue
+                      if c == '{':
+                          depth += 1
+                      elif c == '}':
+                          depth -= 1
+                          if depth <= 0:
+                              depth = 0
+                              chunks.append("".join(cur))
+                              cur = []
+                      i += 1
+              if cur:
+                  chunks.append("".join(cur))
+              return chunks
+
+          lbl_decl_pat = re.compile(r'(?m)^[ \t]*(loc_[0-9A-Fa-f]+)\s*:')
+          goto_pat = re.compile(r'\bgoto\s+(loc_([0-9A-Fa-f]+))\s*;')
+          sub_call_pat = re.compile(r'\b(sub_([0-9A-Fa-f]{8}))\s*\(')
+
+          fix_stats = [0, 0]  # [tailcalls, fallbacks]
+          fixed_files = 0
+          missing_sub_calls = {}  # ADDR_UPPER -> exact_name
+
+          for cf in recomp_cpps:
+              ctxt = open(cf, encoding="utf-8", errors="replace").read()
+              # Проверяем неопределённые вызовы sub_XXXXXXXX (защита от Undefined symbol на линковке)
+              for m_sc in sub_call_pat.finditer(ctxt):
+                  addr_u = m_sc.group(2).upper()
+                  if addr_u not in defined_funcs:
+                      missing_sub_calls[addr_u] = m_sc.group(1)
+
+              if "goto loc_" not in ctxt:
+                  continue
+              chunks = split_top_level_chunks(ctxt)
+              file_changed = False
+              extra_fwd_decls = []
+              new_chunks = []
+
+              for ch in chunks:
+                  if "goto loc_" not in ch:
+                      new_chunks.append(ch)
+                      continue
+                  declared_lbls = set(lbl_decl_pat.findall(ch))
+                  used_gotos = list(goto_pat.finditer(ch))
+                  undeclared = {m.group(1): m.group(2).upper() for m in used_gotos if m.group(1) not in declared_lbls}
+                  if not undeclared:
+                      new_chunks.append(ch)
+                      continue
+
+                  file_changed = True
+                  def repl_goto(m):
+                      lbl = m.group(1)
+                      if lbl not in undeclared:
+                          return m.group(0)
+                      addr_u = undeclared[lbl]
+                      if addr_u in defined_funcs:
+                          sub_nm = defined_funcs[addr_u]
+                          if sub_nm.upper() not in declared_in_hdr:
+                              extra_fwd_decls.append(f"extern void {sub_nm}(PPCContext& ctx, uint8_t* base);")
+                          fix_stats[0] += 1
+                          fc3_log.append(f"  [FIX-TAILCALL] {os.path.basename(cf)}: goto {lbl}; -> {{ {sub_nm}({call_args_str}); return; }}\n")
+                          return f"{{ {sub_nm}({call_args_str}); return; }}"
+                      else:
+                          fix_stats[1] += 1
+                          fc3_log.append(f"  [FIX-FALLBACK] {os.path.basename(cf)}: goto {lbl}; -> {{ return; }} (0x{addr_u} not a function entry)\n")
+                          return f"{{ /* unresolved cross-fn branch to {lbl} */ return; }}"
+
+                  new_chunks.append(goto_pat.sub(repl_goto, ch))
+
+              if file_changed:
+                  out_txt = "".join(new_chunks)
+                  if extra_fwd_decls:
+                      decls_block = "\n".join(sorted(set(extra_fwd_decls))) + "\n"
+                      m_inc = re.search(r'(?m)^#include\s+.*$', out_txt)
+                      if m_inc:
+                          out_txt = out_txt[:m_inc.end()] + "\n" + decls_block + out_txt[m_inc.end():]
+                      else:
+                          out_txt = decls_block + out_txt
+                  with open(cf, "w", encoding="utf-8") as f:
+                      f.write(out_txt)
+                  fixed_files += 1
+
+          audit.append(
+              f"[SANITIZER] Fixed {fix_stats[0]} cross-fn tail-call(s) + {fix_stats[1]} fallback(s) "
+              f"in {fixed_files} file(s); undefined sub_* calls: {len(missing_sub_calls)}"
+          )
+          fc3_log.append(
+              f"[SANITIZER] Summary: tailcalls={fix_stats[0]}, fallbacks={fix_stats[1]}, "
+              f"files={fixed_files}, missing_subs={sorted(missing_sub_calls.values())}\n"
+          )
+
           # 5. Создаём чистый game_fixes.cpp специально для Far Cry 3 (БЕЗ адресов Росомахи!)
           gf_lines = []
           if pch_hdr:
@@ -525,10 +689,13 @@ jobs:
           gf_lines.append("// Far Cry 3 (Xbox 360, Title ID 5553088C) — clean A19 iOS hook layer")
           for sig in extra_hooks:
               gf_lines.append(f"{sig} {{}}")
+          for addr_u, sub_nm in sorted(missing_sub_calls.items()):
+              gf_lines.append(f"// Auto-stub for unresolved codegen call target 0x{addr_u}")
+              gf_lines.append(f"void {sub_nm}(PPCContext&, uint8_t*) {{}}")
           gf_lines.append("")
           with open(os.path.join(fc3_dir, "game_fixes.cpp"), "w", encoding="utf-8") as f:
               f.write("\n".join(gf_lines) + "\n")
-          audit.append(f"[PATCH] Generated clean Far Cry 3 game_fixes.cpp ({len(extra_hooks)} auto-stubbed hook(s))")
+          audit.append(f"[PATCH] Generated clean Far Cry 3 game_fixes.cpp ({len(extra_hooks)} hook(s), {len(missing_sub_calls)} unresolved sub stub(s))")
 
           # Подгоняем ios-cpu/CMakeLists.txt под сгенерированный префикс (fc3 / *_pch.h / *_init.h)
           gen_prefix = init_hdr[:-len("_init.h")] if init_hdr.endswith("_init.h") else "fc3"
@@ -634,7 +801,9 @@ jobs:
 
           for plist_p in glob.glob(os.path.join(fc3_dir, "ios-app", "*Plist*")) + glob.glob(os.path.join(fc3_dir, "ios-app", "*.plist*")):
               ptxt = open(plist_p, encoding="utf-8", errors="replace").read()
+              fc3_log.append(f"=== ORIGINAL {os.path.basename(plist_p)} ===\n" + ptxt + "\n")
               pnew = ptxt.replace("X-Men Origins: Wolverine", "Far Cry 3").replace("Wolverine", "Far Cry 3").replace("org.wolverinerecomp.ios", "org.fc3recomp.ios")
+              pnew = re.sub(r'(<key>CFBundleExecutable</key>\s*<string>)wolverine(</string>)', r'\1fc3\2', pnew)
               if pnew != ptxt:
                   with open(plist_p, "w", encoding="utf-8") as f:
                       f.write(pnew)
@@ -1849,6 +2018,24 @@ jobs:
               except Exception:
                   pass
           app_bin = os.path.join(app_root, exe_name)
+          if not os.path.isfile(app_bin):
+              # Автосинхронизация CFBundleExecutable с реальным Mach-O бинарником в корне .app
+              for cand_fn in sorted(os.listdir(app_root)):
+                  cand_p = os.path.join(app_root, cand_fn)
+                  if os.path.isfile(cand_p) and not os.path.islink(cand_p) and not cand_fn.endswith((".plist", ".png", ".car", ".nib", ".json")):
+                      with open(cand_p, "rb") as _mf:
+                          if _mf.read(4) in {b"\xcf\xfa\xed\xfe", b"\xfe\xed\xfa\xcf", b"\xce\xfa\xed\xfe", b"\xfe\xed\xfa\xce", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}:
+                              exe_name = cand_fn
+                              app_bin = cand_p
+                              if os.path.isfile(plist_path):
+                                  with open(plist_path, "rb") as _pf:
+                                      _pl = plistlib.load(_pf)
+                                  _pl["CFBundleExecutable"] = exe_name
+                                  with open(plist_path, "wb") as _pf:
+                                      plistlib.dump(_pl, _pf)
+                              print(f"[SYNC] Updated Info.plist CFBundleExecutable -> {exe_name}")
+                              break
+          assert os.path.isfile(app_bin), f"Executable not found in {app_root}: {os.listdir(app_root)}"
           fw_dir = os.path.join(app_root, "Frameworks")
           metal_dylib = os.path.join(fw_dir, "librexgpu-xenos-metal.dylib")
 

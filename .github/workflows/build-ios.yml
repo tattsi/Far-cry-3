@@ -864,25 +864,26 @@ jobs:
           #     все REX_HOOK в app/src/ и финал fc3_debug_hooks.cpp + сгенерированная sub_8237E408)
           docs_dir = os.path.join(nx_dir, "docs")
           if os.path.isdir(docs_dir):
-              doc_files = sorted(os.listdir(docs_dir))
-              fc3_log.append(f"\n=== F-Cry3-NX docs/ files ===\n  {doc_files}\n")
-              for dfn in doc_files:
-                  if not dfn.endswith(".md"):
-                      continue
-                  dtxt = open(os.path.join(docs_dir, dfn), encoding="utf-8", errors="replace").read()
-                  if any(k in dtxt.lower() for k in ("0x13c", "0000013c", "8237e408", "fc3_002", "a0000000", "83611cd0")):
-                      fc3_log.append(f"\n=== F-Cry3-NX docs/{dfn} (matches for 0x13C / boot / heap) ===\n")
-                      dlines = dtxt.splitlines()
-                      shown = set()
-                      for li, ln in enumerate(dlines):
-                          if any(k in ln.lower() for k in ("0x13c", "0000013c", "8237e408", "fc3_002", "a0000000", "83611cd0", "fiber", "setjmp")):
-                              for k_i in range(max(0, li - 3), min(len(dlines), li + 18)):
-                                  if k_i not in shown:
-                                      shown.add(k_i)
-                                      fc3_log.append(f"  L{k_i+1}: {dlines[k_i]}\n")
-                              fc3_log.append("  ---\n")
-                              if len(shown) > 250:
-                                  break
+              doc_rels = []
+              for dp, _, fns in os.walk(docs_dir):
+                  for dfn in sorted(fns):
+                      if dfn.endswith(".md"):
+                          doc_rels.append(os.path.relpath(os.path.join(dp, dfn), docs_dir))
+              fc3_log.append(f"\n=== F-Cry3-NX docs/ files ===\n  {doc_rels[:40]}\n")
+              for drel in doc_rels:
+                  if any(k in drel.lower() for k in ("0x13c", "fc3nx-state", "boot", "d3d-hooks")):
+                      dtxt = open(os.path.join(docs_dir, drel), encoding="utf-8", errors="replace").read()
+                      fc3_log.append(f"\n=== F-Cry3-NX docs/{drel} (first 4000 of {len(dtxt)} bytes) ===\n{dtxt[:4000]}\n")
+          for exact_rel, s_ln, e_ln in (
+              ("sdk/src/kernel/xboxkrnl/xboxkrnl_threading.cpp", 260, 355),
+              ("sdk/src/system/xfile.cpp", 100, 225),
+              ("sdk/src/kernel/xam/xam_net.cpp", 755, 815),
+          ):
+              ef = os.path.join(nx_dir, exact_rel)
+              if os.path.isfile(ef):
+                  elns = open(ef, encoding="utf-8", errors="replace").read().splitlines()
+                  seg = "\n".join(f"  L{idx+1}: {elns[idx]}" for idx in range(max(0, s_ln - 1), min(len(elns), e_ln)))
+                  fc3_log.append(f"\n=== F-Cry3-NX {exact_rel} L{s_ln}..L{e_ln} ===\n{seg}\n")
 
           nx_cm = os.path.join(nx_dir, "app/CMakeLists.txt")
           if os.path.isfile(nx_cm):
@@ -1150,6 +1151,121 @@ jobs:
               f"[SANITIZER] Summary: tailcalls={fix_stats[0]}, fallbacks={fix_stats[1]}, "
               f"files={fixed_files}, missing_subs={sorted(missing_sub_calls.values())}\n"
           )
+
+          # 4c. ALL-IN-ONE Far Cry 3 Boot & A19 Fixes прямо в сгенерированных fc3_recomp.*.cpp (0 конфликтов линковки!):
+          #     1) sub_8363CE50: RAII сохранение/восстановление r1 + non-volatile (r13..r31, f14..f31, v14..v31, v64..v127, cr2..cr4)
+          #        и снятие REX_MUSTTAIL — точный фикс краша 0x0000013C в sub_8237E408 (F-Cry3-NX xboxkrnl_threading.cpp:287)!
+          #     2) sub_82385378: защита от битой ссылки [bkt+4] в [0x01000000..0x40000000) (фикс следующего краша 0x04020000)!
+          #     3) sub_83657888: D3D_GpuWaitStep yield/100us sleep после 64 спинов (экономит 1 целое P-ядро A19, FC3_GPUWAIT_YIELD=0 выключает)!
+          fc3_boot_patched = set()
+          for cf in recomp_cpps:
+              ctxt = open(cf, encoding="utf-8", errors="replace").read()
+              need_ce50 = "DEFINE_REX_FUNC(sub_8363CE50)" in ctxt
+              need_5378 = "DEFINE_REX_FUNC(sub_82385378)" in ctxt
+              need_7888 = "DEFINE_REX_FUNC(sub_83657888)" in ctxt
+              if not (need_ce50 or need_5378 or need_7888):
+                  continue
+
+              chunks = split_top_level_chunks(ctxt)
+              new_chunks = []
+              need_thread_headers = False
+
+              for ch in chunks:
+                  if need_ce50 and "DEFINE_REX_FUNC(sub_8363CE50)" in ch and "sub_8363CE50" not in fc3_boot_patched:
+                      fc3_log.append(f"\n=== FULL FC3 generated sub_8363CE50 ({os.path.basename(cf)}, {len(ch)} bytes) ===\n{ch[:8000]}\n")
+                      orig_ch = ch.replace("DEFINE_REX_FUNC(sub_8363CE50)", "static void _fc3_orig_sub_8363CE50(PPCContext& ctx, uint8_t* base)", 1)
+                      orig_ch = re.sub(r'\bREX_MUSTTAIL\s+return\s+([^;]+);', r'{ \1; return; }', orig_ch)
+                      # Динамически сохраняем все неволатильные регистры, которые реально существуют в PPCContext и трогаются функцией
+                      nv_regs = ["r1"] + [f"r{k}" for k in range(13, 32)] + [f"f{k}" for k in range(14, 32)]
+                      if "ctx.v14" in ch:
+                          nv_regs += [f"v{k}" for k in range(14, 32)]
+                      if "ctx.v64" in ch:
+                          nv_regs += [f"v{k}" for k in range(64, 128)]
+                      if "ctx.cr2" in ch:
+                          nv_regs += ["cr2", "cr3", "cr4"]
+                      save_lines = "\n".join(f"  const auto _s_{r} = ctx.{r};" for r in nv_regs)
+                      rest_lines = "\n".join(f"  ctx.{r} = _s_{r};" for r in nv_regs)
+                      wrapper = (
+                          f"{orig_ch}\n"
+                          "DEFINE_REX_FUNC(sub_8363CE50) {\n"
+                          "  REX_FUNC_PROLOGUE();\n"
+                          "  // FC3 Boot Fix (0x0000013C): preserve r1 + non-volatile PPC regs across returning kernel switch\n"
+                          f"{save_lines}\n"
+                          "  _fc3_orig_sub_8363CE50(ctx, base);\n"
+                          f"{rest_lines}\n"
+                          "}\n"
+                      )
+                      new_chunks.append(wrapper)
+                      fc3_boot_patched.add("sub_8363CE50")
+                      audit.append(f"[FC3-BOOTFIX] Patched sub_8363CE50 in {os.path.basename(cf)} (0x13C fix: preserved {len(nv_regs)} regs)")
+                      continue
+
+                  if need_5378 and "DEFINE_REX_FUNC(sub_82385378)" in ch and "sub_82385378" not in fc3_boot_patched:
+                      guard_5378 = (
+                          "REX_FUNC_PROLOGUE();\n"
+                          "  // FC3 Boot Fix (F-Cry3-NX blocker A1 / 0x04020000): clear corrupt low-memory bucket link\n"
+                          "  {\n"
+                          "    const u32 _fc3_d = ctx.r3.u32;\n"
+                          "    if (_fc3_d >= 0x40000000u && _fc3_d < 0xFFF00000u) {\n"
+                          "      const u32 _fc3_bkt = REX_LOAD_U32(_fc3_d + 4);\n"
+                          "      if (_fc3_bkt >= 0x40000000u && _fc3_bkt < 0xFFF00000u) {\n"
+                          "        const u32 _fc3_lnk = REX_LOAD_U32(_fc3_bkt + 4);\n"
+                          "        if (_fc3_lnk >= 0x01000000u && _fc3_lnk < 0x40000000u) {\n"
+                          "          REX_STORE_U32(_fc3_bkt + 4, 0u);\n"
+                          "        }\n"
+                          "      }\n"
+                          "    }\n"
+                          "  }"
+                      )
+                      if "REX_FUNC_PROLOGUE();" in ch:
+                          new_chunks.append(ch.replace("REX_FUNC_PROLOGUE();", guard_5378, 1))
+                          fc3_boot_patched.add("sub_82385378")
+                          audit.append(f"[FC3-BOOTFIX] Patched sub_82385378 in {os.path.basename(cf)} (0x04020000 corrupt-link guard)")
+                          continue
+
+                  if need_7888 and "DEFINE_REX_FUNC(sub_83657888)" in ch and "sub_83657888" not in fc3_boot_patched:
+                      orig_78 = ch.replace("DEFINE_REX_FUNC(sub_83657888)", "static void _fc3_orig_sub_83657888(PPCContext& ctx, uint8_t* base)", 1)
+                      orig_78 = re.sub(r'\bREX_MUSTTAIL\s+return\s+([^;]+);', r'{ \1; return; }', orig_78)
+                      wrapper_78 = (
+                          f"{orig_78}\n"
+                          "DEFINE_REX_FUNC(sub_83657888) {\n"
+                          "  REX_FUNC_PROLOGUE();\n"
+                          "  // FC3 A19 Perf Fix (F-Cry3-NX D3D_GpuWaitStep): yield/sleep instead of burning 100% P-core\n"
+                          "  static const bool _fc3_gw_en = []() {\n"
+                          "    const char* _e = std::getenv(\"FC3_GPUWAIT_YIELD\");\n"
+                          "    return !(_e && _e[0] == '0');\n"
+                          "  }();\n"
+                          "  thread_local u32 _fc3_gw_spins = 0;\n"
+                          "  _fc3_orig_sub_83657888(ctx, base);\n"
+                          "  if (!_fc3_gw_en) return;\n"
+                          "  if (ctx.r3.u32 == 1u) {\n"
+                          "    if (++_fc3_gw_spins > 64u) std::this_thread::sleep_for(std::chrono::microseconds(100));\n"
+                          "    else std::this_thread::yield();\n"
+                          "  } else {\n"
+                          "    _fc3_gw_spins = 0;\n"
+                          "  }\n"
+                          "}\n"
+                      )
+                      new_chunks.append(wrapper_78)
+                      need_thread_headers = True
+                      fc3_boot_patched.add("sub_83657888")
+                      audit.append(f"[FC3-BOOTFIX] Patched sub_83657888 in {os.path.basename(cf)} (D3D_GpuWaitStep yield/100us sleep)")
+                      continue
+
+                  new_chunks.append(ch)
+
+              out_cf = "".join(new_chunks)
+              if need_thread_headers:
+                  hdr_blk = "#include <chrono>\n#include <cstdlib>\n#include <thread>\n"
+                  m_inc = re.search(r'(?m)^#include\s+.*$', out_cf)
+                  if m_inc:
+                      out_cf = out_cf[:m_inc.end()] + "\n" + hdr_blk + out_cf[m_inc.end():]
+                  else:
+                      out_cf = hdr_blk + out_cf
+              with open(cf, "w", encoding="utf-8") as f:
+                  f.write(out_cf)
+
+          fc3_log.append(f"[FC3-BOOTFIX] Applied generated-code patches: {sorted(fc3_boot_patched)}\n")
 
           # 5. Создаём чистый game_fixes.cpp специально для Far Cry 3 (БЕЗ адресов Росомахи!)
           gf_lines = []
@@ -1535,7 +1651,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/out/ios-arm64
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v2-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v3-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build A19 ReXGlue 0.13.1 iOS runtime
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && steps.cache-rexglue-fc3.outputs.cache-hit != 'true' }}
@@ -1832,8 +1948,132 @@ jobs:
               else:
                   vid_audit.append(f"[WARN-RES] FillXVideoMode pattern not found in {rel_vp}\n")
 
+          # 4. FC3 All-In-One ReXGlue Runtime Fixes (xfile.cpp Dirty Disc + xam_net.cpp Login + xthread.cpp 4MB Jetsam stack)
+          sdk_fc3_log = ["\n=== ReXGlue FC3 All-In-One SDK Patches (lc-v3) ===\n"]
+
+          # 4a. xthread.cpp: 4 MB host stack per guest thread instead of 16 MB (~384 MB RAM saved on iOS LiveContainer!)
+          xt_path = os.path.join(rex_src, "src/system/xthread.cpp")
+          if os.path.isfile(xt_path):
+              xt_txt = open(xt_path, encoding="utf-8", errors="replace").read()
+              xt_new, n_xt = re.subn(r'16\s*\*\s*1024\s*\*\s*1024', '4 * 1024 * 1024', xt_txt)
+              if n_xt > 0:
+                  with open(xt_path, "w", encoding="utf-8") as f:
+                      f.write(xt_new)
+                  msg = f"[PATCH-SDK-FC3] xthread.cpp: reduced guest thread host stack 16MB -> 4MB ({n_xt} site(s))"
+                  print(msg)
+                  sdk_fc3_log.append(msg + "\n")
+              else:
+                  sdk_fc3_log.append("[INFO-SDK-FC3] xthread.cpp: no literal 16*1024*1024 stack size found\n")
+
+          # 4b. xam_net.cpp: guard null XSocket pointer in select() so "Logging in." never dereferences null
+          for rel_net in ("src/xam/xam_net.cpp", "src/kernel/xam/xam_net.cpp"):
+              np = os.path.join(rex_src, rel_net)
+              if not os.path.isfile(np):
+                  continue
+              ntxt = open(np, encoding="utf-8", errors="replace").read()
+              # Ловим типовой паттерн LookupObject<XSocket> внутри цикла fd_set, где сразу идёт socket->... без if (!socket)
+              pat_sock = re.compile(
+                  r'^([ \t]*auto\s+(\w+)\s*=\s*[^;\n]*LookupObject<XSocket>\([^;\n]+\);\s*\n)'
+                  r'(?!\s*if\s*\(\s*!\s*\2\b)',
+                  flags=re.M
+              )
+              nnew, n_sk = pat_sock.subn(
+                  lambda m: m.group(1) + f"    if (!{m.group(2)}) {{\n      continue;\n    }}\n"
+                  if "for (" in ntxt[max(0, m.start() - 600):m.start()] else m.group(0),
+                  ntxt
+              )
+              if nnew != ntxt:
+                  with open(np, "w", encoding="utf-8") as f:
+                      f.write(nnew)
+                  msg = f"[PATCH-SDK-FC3] {rel_net}: added null XSocket guard in select/fd_set loop"
+                  print(msg)
+                  sdk_fc3_log.append(msg + "\n")
+              else:
+                  sdk_fc3_log.append(f"[INFO-SDK-FC3] {rel_net}: LookupObject<XSocket> already guarded or different shape\n")
+              break
+
+          # 4c. xfile.cpp: materialize unallocated physical scratch pages on demand via POSIX mprotect()
+          #     (fixes FC3 Dirty Disc error when reading sound_english.fat into scratch physical e.g. 0xF90C9D40!)
+          xf_path = os.path.join(rex_src, "src/system/xfile.cpp")
+          if os.path.isfile(xf_path):
+              xftxt = open(xf_path, encoding="utf-8", errors="replace").read()
+              # Дампим контекст вокруг X_STATUS_ACCESS_VIOLATION в xfile.cpp для прозрачности
+              xflns = xftxt.splitlines()
+              for li, ln in enumerate(xflns):
+                  if "X_STATUS_ACCESS_VIOLATION" in ln:
+                      sdk_fc3_log.append(f"[XFILE-CTX] L{li+1}:\n" + "\n".join(f"  L{k+1}: {xflns[k]}" for k in range(max(0, li-12), min(len(xflns), li+8))) + "\n")
+                      break
+              # Проверяем классический Xenia/ReXGlue блок:
+              #   if (!buffer_physical_heap->QueryRangeAccess(buffer_guest_address, buffer_guest_address + buffer_length - 1, ...)) { result = X_STATUS_ACCESS_VIOLATION; }
+              # или QueryProtect(...) == PageAccess::kNoAccess
+              xf_helper = (
+                  "\n#include <sys/mman.h>\n"
+                  "#include <unistd.h>\n"
+                  "namespace {\n"
+                  "[[maybe_unused]] bool Fc3MaterializePhysicalScratch(rex::memory::Memory* mem, uint32_t guest_addr, uint32_t len) {\n"
+                  "  if (!mem || !len || guest_addr < 0xA0000000u) return false;\n"
+                  "  uint8_t* host = mem->TranslateVirtual(guest_addr);\n"
+                  "  if (!host) return false;\n"
+                  "  const uintptr_t ps = static_cast<uintptr_t>(::getpagesize());\n"
+                  "  const uintptr_t start = reinterpret_cast<uintptr_t>(host) & ~(ps - 1u);\n"
+                  "  const uintptr_t end = (reinterpret_cast<uintptr_t>(host) + len + ps - 1u) & ~(ps - 1u);\n"
+                  "  return ::mprotect(reinterpret_cast<void*>(start), end - start, PROT_READ | PROT_WRITE) == 0;\n"
+                  "}\n"
+                  "}  // namespace\n"
+              )
+              # Патчим только если точно совпал блок с buffer_physical_heap и X_STATUS_ACCESS_VIOLATION!
+              pat_xf = re.compile(
+                  r'(if\s*\(\s*!buffer_physical_heap->QueryRangeAccess\([^)]+\)\s*\)\s*\{\s*\n)([ \t]*result\s*=\s*X_STATUS_ACCESS_VIOLATION;)',
+                  flags=re.M
+              )
+              if pat_xf.search(xftxt) and "Fc3MaterializePhysicalScratch" not in xftxt:
+                  xf_new = pat_xf.sub(
+                      r'if (!buffer_physical_heap->QueryRangeAccess(buffer_guest_address, buffer_guest_address + buffer_length - 1) && !Fc3MaterializePhysicalScratch(memory(), buffer_guest_address, buffer_length)) {\n\2',
+                      xftxt, count=1
+                  )
+                  # Подставляем точные аргументы оригинального QueryRangeAccess из совпадения (не меняем сигнатуру!)
+                  m_xf = pat_xf.search(xftxt)
+                  orig_cond = m_xf.group(1)
+                  patched_cond = orig_cond.replace(") {", " && !Fc3MaterializePhysicalScratch(memory(), buffer_guest_address, buffer_length)) {", 1)
+                  xf_new = xftxt[:m_xf.start(1)] + patched_cond + xftxt[m_xf.end(1):]
+                  inc_m = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', xf_new, flags=re.M))
+                  if inc_m:
+                      xf_new = xf_new[:inc_m[-1].end()] + xf_helper + xf_new[inc_m[-1].end():]
+                  else:
+                      xf_new = xf_helper + xf_new
+                  with open(xf_path, "w", encoding="utf-8") as f:
+                      f.write(xf_new)
+                  msg = "[PATCH-SDK-FC3] xfile.cpp: enabled on-demand physical scratch page materialization (Dirty Disc fix)"
+                  print(msg)
+                  sdk_fc3_log.append(msg + "\n")
+              else:
+                  # Также проверяем вариант с buffer_start_heap->QueryProtect
+                  pat_xf2 = re.compile(
+                      r'(buffer_start_heap->QueryProtect\([^)]+\)\s*==\s*[^;\n)]*kNoAccess\b)',
+                      flags=re.M
+                  )
+                  m_xf2 = pat_xf2.search(xftxt)
+                  if m_xf2 and "Fc3MaterializePhysicalScratch" not in xftxt:
+                      xf_new = (
+                          xftxt[:m_xf2.start(1)]
+                          + "(" + m_xf2.group(1) + " && !Fc3MaterializePhysicalScratch(memory(), buffer_guest_address, buffer_length))"
+                          + xftxt[m_xf2.end(1):]
+                      )
+                      inc_m = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', xf_new, flags=re.M))
+                      if inc_m:
+                          xf_new = xf_new[:inc_m[-1].end()] + xf_helper + xf_new[inc_m[-1].end():]
+                      else:
+                          xf_new = xf_helper + xf_new
+                      with open(xf_path, "w", encoding="utf-8") as f:
+                          f.write(xf_new)
+                      msg = "[PATCH-SDK-FC3] xfile.cpp: enabled physical scratch materialization on kNoAccess (Dirty Disc fix)"
+                      print(msg)
+                      sdk_fc3_log.append(msg + "\n")
+                  else:
+                      sdk_fc3_log.append("[INFO-SDK-FC3] xfile.cpp: QueryRangeAccess/kNoAccess pattern not matched (logged context above)\n")
+
           with open("build_logs/opt_audit.log", "a", encoding="utf-8") as f:
-              f.write("".join(vid_audit))
+              f.write("".join(vid_audit) + "".join(sdk_fc3_log))
           PYEOF
 
           IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)
@@ -1886,7 +2126,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/out/ios-arm64
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v2-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v3-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Restore cached A19 XeniOS Metal driver for Far Cry 3
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}

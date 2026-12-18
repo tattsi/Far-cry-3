@@ -473,18 +473,160 @@ jobs:
                   f.write(build_clean_fc3_manifest(tu5_file))
               audit.append("[MANIFEST] Generated clean ReXGlue 0.13.1 FC3 manifest (name=fc3, zero Wolverine setjmp/longjmp addresses)")
 
-          # 3. Запускаем ReXGlue 0.13.1 codegen (с автофоллбеком на чистый FC3 0.13.1 манифест)
-          rexglue_bin = os.environ["REXGLUE_BIN"]
-          res = subprocess.run([rexglue_bin, "codegen", "fc3_manifest.toml"],
-                               cwd=os.path.join(fc3_dir, "local"), capture_output=True, text=True)
+          # Определяем точное имя таблицы функций из F-Cry3-NX/app/overrides.toml и логируем его
+          detected_table_hdrs = []
+          nx_ovr = os.path.join(nx_dir, "app/overrides.toml")
+          if os.path.isfile(nx_ovr):
+              ovr_txt = open(nx_ovr, encoding="utf-8", errors="replace").read()
+              fc3_log.append("=== F-Cry3-NX app/overrides.toml (first 60 lines) ===\n" + "\n".join(ovr_txt.splitlines()[:60]) + "\n")
+              for m_th in re.finditer(r'(?m)^\[([A-Za-z0-9_.-]*functions[A-Za-z0-9_.-]*)\]\s*$', ovr_txt):
+                  hdr_nm = m_th.group(1)
+                  if hdr_nm not in detected_table_hdrs:
+                      detected_table_hdrs.append(hdr_nm)
 
+          # 3. Запускаем ReXGlue 0.13.1 codegen + АВТО-РЕЗОЛВЕР Unresolved function (напр. 0x8362B300 -> 0x8363CE50)!
+          rexglue_bin = os.environ["REXGLUE_BIN"]
+          local_dir = os.path.join(fc3_dir, "local")
+          gen_dir = os.path.join(fc3_dir, "local/generated/default")
+
+          def run_codegen():
+              return subprocess.run([rexglue_bin, "codegen", "fc3_manifest.toml"],
+                                    cwd=local_dir, capture_output=True, text=True)
+
+          def parse_unresolved(stderr_txt):
+              # Ловим Unresolved function / b target / bl target / branch target / call target
+              found = []
+              seen_u = set()
+              for mu in re.finditer(r'Unresolved\s+(?:function|(?:b|bl|branch|call)\s+target)\s+0x([0-9A-Fa-f]{8})(?:\s+from\s+0x([0-9A-Fa-f]{8}))?', stderr_txt):
+                  tgt = int(mu.group(1), 16)
+                  if tgt not in seen_u:
+                      seen_u.add(tgt)
+                      found.append(tgt)
+              return found
+
+          def collect_defined_sub_addrs():
+              addrs = []
+              pat_s = re.compile(r'(?m)^[ \t]*(?:[A-Z0-9_]*FUNC[A-Z0-9_]*\s*\(\s*(?:__imp__)?|(?:extern\s+"C"\s+)?void\s+)sub_([0-9A-Fa-f]{8})\b')
+              if os.path.isdir(gen_dir):
+                  for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
+                      ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                      for ms in pat_s.finditer(ctxt):
+                          addrs.append(int(ms.group(1), 16))
+              return sorted(set(addrs))
+
+          def append_manifest_functions(base_toml, table_hdr, func_entries):
+              # Безопасно сливаем в уже существующую таблицу [table_hdr] (без ошибки duplicate table в TOML)
+              entry_lines = [f"0x{addr_i:08X} = {rhs}" for addr_i, rhs in sorted(func_entries.items())]
+              m_exist = re.search(rf'(?m)^\[{re.escape(table_hdr)}\]\s*$', base_toml)
+              if m_exist:
+                  return base_toml[:m_exist.end()] + "\n" + "\n".join(entry_lines) + base_toml[m_exist.end():]
+              return "\n".join([base_toml.rstrip(), "", f"[{table_hdr}]"] + entry_lines) + "\n"
+
+          res = run_codegen()
           if res.returncode != 0 and chosen_manifest:
               fc3_log.append(f"[WARN] codegen with {chosen_manifest} failed (rc={res.returncode}):\n{res.stderr[-2000:]}\n")
               fc3_log.append("[FALLBACK] Retrying codegen with clean ReXGlue 0.13.1 FC3 manifest (name=fc3)...\n")
               with open(manifest_dst, "w", encoding="utf-8") as f:
                   f.write(build_clean_fc3_manifest(tu5_file))
-              res = subprocess.run([rexglue_bin, "codegen", "fc3_manifest.toml"],
-                                   cwd=os.path.join(fc3_dir, "local"), capture_output=True, text=True)
+              res = run_codegen()
+
+          base_manifest_txt = open(manifest_dst, encoding="utf-8").read()
+          last_manifest_on_disk = base_manifest_txt
+          unresolved = parse_unresolved(res.stderr) if res.returncode == 0 else []
+          resolved_entries = {}
+          active_table_hdr = None
+
+          # Итеративно резолвим все Unresolved function (напр. 0x8363CE50), чтобы не падать с SIGABRT в рантайме!
+          for round_idx in range(1, 5):
+              if res.returncode != 0 or not unresolved:
+                  break
+              fc3_log.append(f"[RESOLVER] Round {round_idx}: found {len(unresolved)} unresolved target(s): {[hex(x) for x in unresolved]}\n")
+              known_addrs = collect_defined_sub_addrs()
+
+              split_entries = {}
+              plain_entries = {}
+              for tgt in unresolved:
+                  plain_entries[tgt] = "{}"
+                  split_entries[tgt] = "{}"
+                  prev_cands = [a for a in known_addrs if a < tgt]
+                  if prev_cands:
+                      prev_a = prev_cands[-1]
+                      diff = tgt - prev_a
+                      if 4 <= diff <= 0x20000:
+                          split_entries[prev_a] = f"{{ size = 0x{diff:X} }}"
+                          fc3_log.append(f"[RESOLVER] Candidate split for 0x{tgt:08X}: prev sub_0x{prev_a:08X} (size=0x{diff:X})\n")
+
+              if active_table_hdr:
+                  table_candidates = [active_table_hdr]
+              else:
+                  table_candidates = []
+                  for th in (["entrypoint.functions", "functions"] + detected_table_hdrs):
+                      if th not in table_candidates:
+                          table_candidates.append(th)
+
+              attempt_plans = []
+              for th in table_candidates:
+                  merged_plain = dict(resolved_entries)
+                  merged_plain.update(plain_entries)
+                  attempt_plans.append((f"{th}/plain", th, merged_plain))
+                  if split_entries != plain_entries:
+                      merged_split = dict(resolved_entries)
+                      merged_split.update(split_entries)
+                      attempt_plans.append((f"{th}/split", th, merged_split))
+
+              round_improved = False
+              best_res = res
+              best_manifest = open(manifest_dst, encoding="utf-8").read()
+              best_unresolved = unresolved
+
+              for plan_name, th, entries_map in attempt_plans:
+                  cand_toml = append_manifest_functions(base_manifest_txt, th, entries_map)
+                  with open(manifest_dst, "w", encoding="utf-8") as f:
+                      f.write(cand_toml)
+                  try_res = run_codegen()
+                  last_manifest_on_disk = cand_toml
+                  if try_res.returncode == 0:
+                      new_unres = parse_unresolved(try_res.stderr)
+                      fc3_log.append(f"[RESOLVER] Plan {plan_name}: rc=0, remaining unresolved={[hex(x) for x in new_unres]}\n")
+                      if len(new_unres) < len(best_unresolved) or (set(unresolved) - set(new_unres)):
+                          best_res = try_res
+                          best_manifest = cand_toml
+                          best_unresolved = new_unres
+                          resolved_entries = dict(entries_map)
+                          active_table_hdr = th
+                          round_improved = True
+                          if not new_unres:
+                              break
+                  else:
+                      err_tail = try_res.stderr.strip().splitlines()[-3:]
+                      fc3_log.append(f"[RESOLVER] Plan {plan_name}: rc={try_res.returncode} ({' | '.join(err_tail)})\n")
+
+              with open(manifest_dst, "w", encoding="utf-8") as f:
+                  f.write(best_manifest)
+              # Гарантируем, что файлы в generated/default/ на диске 100% соответствуют best_manifest!
+              if best_manifest != last_manifest_on_disk:
+                  best_res = run_codegen()
+                  last_manifest_on_disk = best_manifest
+              if not round_improved:
+                  res = best_res
+                  fc3_log.append(f"[RESOLVER] Could not eliminate remaining unresolved via manifest: {[hex(x) for x in best_unresolved]}\n")
+                  break
+              res = best_res
+              unresolved = best_unresolved
+
+          # Диагностика контекста вокруг 0x8362B300 / любых оставшихся Unresolved вызовов в сгенерированных .cpp
+          if res.returncode == 0 and unresolved:
+              for tgt in unresolved:
+                  hex_s = f"{tgt:08X}"
+                  for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
+                      ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                      if hex_s.lower() in ctxt.lower():
+                          clines = ctxt.splitlines()
+                          for li, ln in enumerate(clines):
+                              if hex_s.lower() in ln.lower():
+                                  fc3_log.append(f"[UNRESOLVED-CTX] {os.path.basename(cf)}:{li+1}:\n" + "\n".join(clines[max(0, li-6):min(len(clines), li+7)]) + "\n---\n")
+                                  break
+                          break
 
           with open("build_logs/codegen.log", "w", encoding="utf-8") as f:
               f.write(f"Return code: {res.returncode}\n=== STDOUT ===\n{res.stdout}\n=== STDERR ===\n{res.stderr}\n")
@@ -493,9 +635,15 @@ jobs:
               with open("build_logs/fc3_audit.log", "w", encoding="utf-8") as f:
                   f.write("".join(fc3_log))
               raise SystemExit(f"rexglue codegen failed for Far Cry 3 with code {res.returncode}")
+          if unresolved:
+              audit.append(f"[WARN] Remaining unresolved codegen target(s): {[hex(x) for x in unresolved]}")
+              with open("build_logs/fc3_audit.log", "w", encoding="utf-8") as f:
+                  f.write("\n".join(audit) + "\n\n" + "".join(fc3_log))
+              raise SystemExit(f"Unresolved runtime call target(s) still present after auto-resolver: {[hex(x) for x in unresolved]} — aborting early before 6-min C++ build!")
+          if resolved_entries:
+              audit.append(f"[RESOLVER] Auto-resolved ALL missing FC3 functions via [{active_table_hdr}]: {[hex(k) for k in sorted(resolved_entries)]}")
 
           # 4. Автодетект сгенерированных файлов в local/generated/default/ (*_init.h, *_pch.h, внешние хуки)
-          gen_dir = os.path.join(fc3_dir, "local/generated/default")
           gen_files = sorted(os.listdir(gen_dir))
           init_hdr = next((f for f in gen_files if f.endswith("_init.h")), None)
           pch_hdr = next((f for f in gen_files if f.endswith("_pch.h")), None)
@@ -530,7 +678,7 @@ jobs:
               for m_hd in re.finditer(r'\b(sub_[0-9A-Fa-f]{8})\b', htxt):
                   declared_in_hdr.add(m_hd.group(1).upper())
 
-          def_pat_macro = re.compile(r'(?m)^[ \t]*(?:PPC_FUNC_IMPL|REX_FUNC|DEFINE_REX_FUNC|PPC_FUNC|REX_PPC_FUNC)\s*\(\s*(?:__imp__)?(sub_([0-9A-Fa-f]{8}))\s*\)')
+          def_pat_macro = re.compile(r'(?m)^[ \t]*[A-Z0-9_]*FUNC[A-Z0-9_]*\s*\(\s*(?:__imp__)?(sub_([0-9A-Fa-f]{8}))\s*\)')
           def_pat_void = re.compile(r'(?m)^[ \t]*(?:extern\s+"C"\s+)?void\s+(sub_([0-9A-Fa-f]{8}))\s*\(')
           call_sample_pat = re.compile(r'\bsub_[0-9A-Fa-f]{8}\s*\(([^;()\n]+)\)\s*;')
 
@@ -614,11 +762,12 @@ jobs:
 
           for cf in recomp_cpps:
               ctxt = open(cf, encoding="utf-8", errors="replace").read()
-              # Проверяем неопределённые вызовы sub_XXXXXXXX (защита от Undefined symbol на линковке)
-              for m_sc in sub_call_pat.finditer(ctxt):
-                  addr_u = m_sc.group(2).upper()
-                  if addr_u not in defined_funcs:
-                      missing_sub_calls[addr_u] = m_sc.group(1)
+              # Проверяем неопределённые вызовы sub_XXXXXXXX только если индекс функций успешно собран (защита от дубликатов на линковке)
+              if defined_funcs:
+                  for m_sc in sub_call_pat.finditer(ctxt):
+                      addr_u = m_sc.group(2).upper()
+                      if addr_u not in defined_funcs:
+                          missing_sub_calls[addr_u] = m_sc.group(1)
 
               if "goto loc_" not in ctxt:
                   continue

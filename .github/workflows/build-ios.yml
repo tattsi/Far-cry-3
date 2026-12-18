@@ -1333,13 +1333,7 @@ jobs:
                           self->base = base;
                           self->running.store(true, std::memory_order_relaxed);
 
-                          // 2. Run the REAL generated SwitchToFiber: saves ALL outgoing regs (CR/FPSCR/GPR/FPR/VMX) to [out],
-                          //    loads incoming LR/CR/FPSCR/FPR/VMX from [in], writes [KTHREAD+356]=in, and calls real
-                          //    __imp__KeSetCurrentStackPointers (exact SDK KTHREAD/KPCR offsets!).
-                          _fc3_orig_sub_8363CE50(ctx, base);
-                          Fc3LoadGprState(ctx, base, in);
-
-                          // 3. Resolve incoming fiber (exact F-Cry3-NX protocol + safe CreateFiber address reuse!)
+                          // 2. Look up incoming fiber
                           Fc3GuestFiber* target = nullptr;
                           {{
                             std::lock_guard<std::mutex> lk(g_fc3_fiber_mtx);
@@ -1347,16 +1341,17 @@ jobs:
                             target = (it == g_fc3_fibers.end()) ? nullptr : it->second;
                           }}
 
-                          const bool is_fresh = (static_cast<u32>(ctx.lr) == 0x8363CE40u);
+                          const uint64_t cur_r13 = ctx.r13.u64;
+                          bool is_fresh = (REX_LOAD_U32(in + 28) == 0x8363CE40u);
+
                           if (!target || !target->has_host || is_fresh) {{
                             if (!is_fresh) {{
-                              // Unknown fiber without start thunk: safe no-op fallback (F-Cry3-NX L589..L598)
+                              // Unknown fiber without CreateFiber start thunk: safe no-op fallback
                               self->running.store(false, std::memory_order_relaxed);
-                              Fc3LoadGprState(ctx, base, out);
                               return;
                             }}
                             target = Fc3FiberFor(in, nullptr);
-                            // If reusing a previous fiber address, wait until its old switch-out completes
+                            // If reusing a previous fiber address, wait until its old switch-out finishes
                             if (target->has_host) {{
                               bool expected = false;
                               while (!target->running.compare_exchange_weak(expected, true, std::memory_order_acquire)) {{
@@ -1369,14 +1364,18 @@ jobs:
                             if (!Fc3EnsureHostStack(target)) {{
                               target->running.store(false, std::memory_order_release);
                               self->running.store(false, std::memory_order_relaxed);
-                              Fc3LoadGprState(ctx, base, out);
                               return;
                             }}
+                            // Run real generated SwitchToFiber on a LOCAL COPY so `self->ctx` is NEVER clobbered!
+                            PPCContext tmp_ctx = ctx;
+                            _fc3_orig_sub_8363CE50(tmp_ctx, base);
+                            Fc3LoadGprState(tmp_ctx, base, in);
+                            tmp_ctx.r13.u64 = cur_r13;
                             if (!target->ctx || !target->owns_ctx) {{
-                              target->ctx = new PPCContext(ctx);
+                              target->ctx = new PPCContext(tmp_ctx);
                               target->owns_ctx = true;
                             }} else {{
-                              *target->ctx = ctx;
+                              *target->ctx = tmp_ctx;
                             }}
                             target->guest_addr = in;
                             target->base = base;
@@ -1388,23 +1387,55 @@ jobs:
                             target->host_ctx.sp  = static_cast<uint64_t>(target->stack_top);
                             target->has_host = true;
                           }} else {{
-                            // Wait if target fiber is still finishing its switch-out on another OS thread
+                            // CRITICAL: acquire `target->running` FIRST so `target` is 100% parked at fc3_fiber_swap
+                            // before touching `[in]` or `target->ctx` (eliminates stale-register race across P-cores!)
                             bool expected = false;
                             while (!target->running.compare_exchange_weak(expected, true, std::memory_order_acquire)) {{
                               expected = false;
                               std::this_thread::yield();
                             }}
-                            // CRITICAL (F-Cry3-NX L492/L615): load restored regs + current OS thread's r13 into target's PPCContext!
-                            if (target->ctx != &ctx) {{
-                              *target->ctx = ctx;
+                            // Re-check fresh sentinel after acquiring ownership (in case of rapid DeleteFiber+CreateFiber reuse)
+                            if (REX_LOAD_U32(in + 28) == 0x8363CE40u) {{
+                              if (!Fc3EnsureHostStack(target)) {{
+                                target->running.store(false, std::memory_order_release);
+                                self->running.store(false, std::memory_order_relaxed);
+                                return;
+                              }}
+                              PPCContext tmp_ctx = ctx;
+                              _fc3_orig_sub_8363CE50(tmp_ctx, base);
+                              Fc3LoadGprState(tmp_ctx, base, in);
+                              tmp_ctx.r13.u64 = cur_r13;
+                              if (!target->ctx || !target->owns_ctx) {{
+                                target->ctx = new PPCContext(tmp_ctx);
+                                target->owns_ctx = true;
+                              }} else {{
+                                *target->ctx = tmp_ctx;
+                              }}
+                              target->guest_addr = in;
+                              target->base = base;
+                              target->host_ctx = Fc3Arm64Ctx{{}};
+                              target->host_ctx.x19 = reinterpret_cast<uint64_t>(&Fc3FiberStart);
+                              target->host_ctx.x20 = reinterpret_cast<uint64_t>(target);
+                              target->host_ctx.x29 = 0;
+                              target->host_ctx.x30 = reinterpret_cast<uint64_t>(&fc3_fiber_trampoline);
+                              target->host_ctx.sp  = static_cast<uint64_t>(target->stack_top);
+                              target->has_host = true;
+                            }} else {{
+                              // Run real SwitchToFiber on a LOCAL COPY to keep guest [out] save area, [KTHREAD+356]=in,
+                              // and real __imp__KeSetCurrentStackPointers coherent — WITHOUT clobbering `self->ctx` or `target->ctx`!
+                              PPCContext tmp_ctx = ctx;
+                              _fc3_orig_sub_8363CE50(tmp_ctx, base);
+                              // `target->ctx` ALREADY holds 100% of `target`'s exact live PPCContext from when it parked;
+                              // only migrate this OS thread's `r13` (KPCR) into `target->ctx`!
+                              target->ctx->r13.u64 = cur_r13;
                             }}
                           }}
 
-                          // 4. Perform real ARM64 host fiber switch (handoff via `target` — ZERO TLS caching hazard!)
+                          // 4. Perform real ARM64 host fiber switch (handoff via `target` — ZERO TLS caching!)
                           target->handoff_from = self;
                           fc3_fiber_swap(&self->host_ctx, &target->host_ctx);
 
-                          // 5. Resumed on `self`: whoever switched here already populated `*self->ctx` (our `ctx`)!
+                          // 5. Resumed on `self`: `self->ctx` was NEVER clobbered and already has this OS thread's `r13`!
                           if (Fc3GuestFiber* prev = self->handoff_from) {{
                             self->handoff_from = nullptr;
                             prev->running.store(false, std::memory_order_release);
@@ -1415,8 +1446,8 @@ jobs:
                       need_fiber_headers = True
                       fc3_boot_patched.add("sub_8363CE50")
                       audit.append(
-                          f"[FC3-BOOTFIX] Replaced sub_8363CE50 in {os.path.basename(cf)} with F-Cry3-NX ARM64 SwitchToFiber v4.1 "
-                          f"(_fc3_orig_sub_8363CE50 + real KeSetCurrentStackPointers + 4MB mmap stack + lpParameter=[fiber+0])"
+                          f"[FC3-BOOTFIX] Replaced sub_8363CE50 in {os.path.basename(cf)} with SwitchToFiber v5 "
+                          f"(race-free acquire-before-swap + non-clobbering tmp_ctx + real KeSetCurrentStackPointers + 4MB mmap stack)"
                       )
                       continue
 
@@ -3326,8 +3357,9 @@ jobs:
           # Экспортируем компактную карту адресов sub_* (для 100%-точной расшифровки любого крэша на iOS)
           FC3_MAIN_BIN=$(find "dist/Payload/$APP_NAME" -maxdepth 1 -type f \( -name "fc3" -o -name "wolverine" \) -print -quit || true)
           if [ -n "$FC3_MAIN_BIN" ] && [ -f "$FC3_MAIN_BIN" ]; then
-            nm -n "$FC3_MAIN_BIN" 2>/dev/null | grep -E ' _?(sub_[0-9A-Fa-f]{8}|fc3_fiber_)' | gzip -9 > build_logs/fc3_syms.txt.gz || true
+            nm -n "$FC3_MAIN_BIN" 2>/dev/null | grep -E ' [Tt] .*?(sub_[0-9A-Fa-f]{8}|fc3_fiber_)' | grep -v '\.island$' | gzip -9 > build_logs/fc3_syms.txt.gz || true
             ls -lh build_logs/fc3_syms.txt.gz || true
+            gzcat build_logs/fc3_syms.txt.gz 2>/dev/null | awk '$1 >= "0000000100600000"' | head -n 5 || true
           fi
 
           (

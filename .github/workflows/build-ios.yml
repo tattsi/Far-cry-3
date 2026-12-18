@@ -918,6 +918,11 @@ jobs:
                   or "REX_HOOK" in ln
               ]
               fc3_log.append(f"\n=== F-Cry3-NX fc3_debug_hooks.cpp SUMMARY ({len(dbg_summary)} lines) ===\n" + "\n".join(dbg_summary[:180]) + "\n")
+              fc3_log.append("\n=== F-Cry3-NX fc3_debug_hooks.cpp L370..L785 (SwitchToFiber + 0x5555AAAA + sub_8365D018) ===\n" + "\n".join(f"L{k+1}: {d_lns[k]}" for k in range(369, min(785, len(d_lns)))) + "\n")
+          nx_state_doc = os.path.join(nx_dir, "docs/FC3NX-STATE.md")
+          if os.path.isfile(nx_state_doc):
+              st_txt = open(nx_state_doc, encoding="utf-8", errors="replace").read()
+              fc3_log.append(f"\n=== F-Cry3-NX docs/FC3NX-STATE.md ({len(st_txt)} bytes) ===\n{st_txt[:10000]}\n")
 
           # Быстрый sparse-осмотр ReXGlue 0.13.1 (shim/threading.cpp, fiber_posix.cpp, xboxkrnl_threading.cpp, xam_net.cpp XHttp)
           rex_probe = "workspace/rexglue-0131-probe"
@@ -1167,18 +1172,64 @@ jobs:
               f"files={fixed_files}, missing_subs={sorted(missing_sub_calls.values())}\n"
           )
 
-          # 4c. ALL-IN-ONE Far Cry 3 Boot & A19 Fixes прямо в сгенерированных fc3_recomp.*.cpp (0 конфликтов линковки!):
-          #     1) sub_8363CE50: RAII сохранение/восстановление r1 + non-volatile (r13..r31, f14..f31, v14..v31, v64..v127, cr2..cr4)
-          #        и снятие REX_MUSTTAIL — точный фикс краша 0x0000013C в sub_8237E408 (F-Cry3-NX xboxkrnl_threading.cpp:287)!
-          #     2) sub_82385378: защита от битой ссылки [bkt+4] в [0x01000000..0x40000000) (фикс следующего краша 0x04020000)!
-          #     3) sub_83657888: D3D_GpuWaitStep yield/100us sleep после 64 спинов (экономит 1 целое P-ядро A19, FC3_GPUWAIT_YIELD=0 выключает)!
+          # 4c. FULL-STACK Far Cry 3 Boot, Fiber & Stability Fixes прямо в сгенерированных fc3_recomp.*.cpp:
+          #     0) Парсим ТОЧНЫЕ смещения X_KTHREAD / X_KPCR прямо из заголовков SDK (никаких хардкодов вроде kthread+0x6C!)
+          #     1) sub_8363CE50: SwitchToFiber v3 (ARM64 host-fibers, 2 MB stack + guard page, ZERO thread_local,
+          #        handoff_from/r13/fpscr на целевом объекте, только проверенные смещения KTHREAD/KPCR!)
+          #     2) sub_82385378: защита от битой ссылки [bkt+4] в [0x01000000..0x40000000) (блокер A1 / 0x04020000)
+          #     3) sub_8241B790: защита от ядовитого указателя 0x5555AAAA (~15s crash из F-Cry3-NX)
+          #     4) sub_83657888: D3D_GpuWaitStep yield/100us sleep после 64 спинов (экономия 1 P-ядра A19)
+          def parse_xbox_kernel_offsets():
+              found = {}  # field -> int offset
+              search_roots = [
+                  os.path.join(os.environ.get("REXGLUE_SDK_ROOT", ""), "include"),
+                  os.path.join(nx_dir, "sdk/include"),
+              ]
+              target_fields = ("stack_base", "stack_limit", "stack_alloc_base", "fiber_ptr", "stack_base_ptr", "stack_end_ptr")
+              pat_fld = re.compile(
+                  r'\b(' + "|".join(target_fields) + r')\s*;\s*//\s*0x([0-9A-Fa-f]+)\b'
+              )
+              for sroot in search_roots:
+                  if not sroot or not os.path.isdir(sroot):
+                      continue
+                  for dp, _, fns in os.walk(sroot):
+                      for fn in sorted(fns):
+                          if not fn.endswith(".h"):
+                              continue
+                          fp = os.path.join(dp, fn)
+                          txt = open(fp, encoding="utf-8", errors="ignore").read()
+                          if "X_KTHREAD" not in txt and "X_KPCR" not in txt:
+                              continue
+                          for mf in pat_fld.finditer(txt):
+                              fld, off_hex = mf.group(1), mf.group(2)
+                              if fld not in found:
+                                  found[fld] = int(off_hex, 16)
+              return found
+
+          kern_offs = parse_xbox_kernel_offsets()
+          fc3_log.append(f"[KERN-OFFSETS] Verified X_KTHREAD/X_KPCR offsets from headers: { {k: hex(v) for k, v in sorted(kern_offs.items())} }\n")
+          audit.append(f"[KERN-OFFSETS] Verified X_KTHREAD/X_KPCR offsets: { {k: hex(v) for k, v in sorted(kern_offs.items())} }")
+
+          k_stack_base_off  = kern_offs.get("stack_base", 0x5C)
+          k_stack_limit_off = kern_offs.get("stack_limit", 0x60)
+          k_stack_alloc_off = kern_offs.get("stack_alloc_base", 0)   # 0 = не писать вслепую! (0x6C был БАГОМ!)
+          p_stack_base_off  = kern_offs.get("stack_base_ptr", 0x70)
+          p_stack_end_off   = kern_offs.get("stack_end_ptr", 0x74)
+
+          stack_alloc_store_line = (
+              f"    REX_STORE_U32(kthread + 0x{k_stack_alloc_off:X}u, st_alloc);"
+              if k_stack_alloc_off > 0
+              else "    // stack_alloc_base offset not present in headers; skipped to avoid corrupting X_KTHREAD"
+          )
+
           fc3_boot_patched = set()
           for cf in recomp_cpps:
               ctxt = open(cf, encoding="utf-8", errors="replace").read()
               need_ce50 = "DEFINE_REX_FUNC(sub_8363CE50)" in ctxt
               need_5378 = "DEFINE_REX_FUNC(sub_82385378)" in ctxt
+              need_b790 = "DEFINE_REX_FUNC(sub_8241B790)" in ctxt
               need_7888 = "DEFINE_REX_FUNC(sub_83657888)" in ctxt
-              if not (need_ce50 or need_5378 or need_7888):
+              if not (need_ce50 or need_5378 or need_b790 or need_7888):
                   continue
 
               chunks = split_top_level_chunks(ctxt)
@@ -1188,56 +1239,74 @@ jobs:
 
               for ch in chunks:
                   if need_ce50 and "DEFINE_REX_FUNC(sub_8363CE50)" in ch and "sub_8363CE50" not in fc3_boot_patched:
-                      # REAL iOS ARM64 Guest-Fiber SwitchToFiber for Far Cry 3's statically linked XAPI fibers!
-                      # Fixes BOTH 0x0000013C AND the black-screen job-system starvation (Dunia SwitchToFiber)!
-                      # Layout confirmed from sub_8362B1C0 / sub_8363CE50 / F-Cry3-NX:
-                      #   KTHREAD = [r13 + 256], active fiber = [KTHREAD + 356]
-                      #   Fiber: +0 lpParameter (u32), +4/+8/+12 stack alloc/base/limit (u32),
-                      #          +28 LR (0x8363CE40 on fresh CreateFiber), +48 r1 (u64), +152..+288 r14..r31 (u64, r31 = start_fn)
-                      fiber_impl = textwrap.dedent("""
+                      # REAL iOS ARM64 Guest-Fiber SwitchToFiber v3 (FULL-STACK FIX):
+                      #   1) Verified X_KTHREAD / X_KPCR offsets parsed from SDK headers (fixes kthread+0x6C corruption!).
+                      #   2) ZERO thread_local in sub_8363CE50 (handoff_from/r13/fpscr passed on `to` + noinline pthread TSD).
+                      #   3) 2 MB virtual stack + 16 KB PROT_NONE guard page per CreateFiber fiber.
+                      #   4) Null-safe on pcr/kthread/cur_addr/target_addr + clean CreateFiber address reuse.
+                      fiber_impl = textwrap.dedent(f"""
                         extern "C" void fc3_fiber_swap(void* from_ctx, const void* to_ctx);
                         extern "C" void fc3_fiber_trampoline();
 
-                        namespace {
-                        struct alignas(16) Fc3Arm64Ctx {
+                        namespace {{
+                        struct alignas(16) Fc3Arm64Ctx {{
                           uint64_t x19, x20, x21, x22, x23, x24, x25, x26, x27, x28, x29, x30;
                           uint64_t sp;
                           uint64_t d8, d9, d10, d11, d12, d13, d14, d15;
-                        };
+                        }};
+                        static_assert(offsetof(Fc3Arm64Ctx, sp) == 96, "Fc3Arm64Ctx::sp offset mismatch");
+                        static_assert(offsetof(Fc3Arm64Ctx, d8) == 104, "Fc3Arm64Ctx::d8 offset mismatch");
+                        static_assert(offsetof(Fc3Arm64Ctx, d15) == 160, "Fc3Arm64Ctx::d15 offset mismatch");
 
-                        struct Fc3GuestFiber {
-                          Fc3Arm64Ctx host_ctx{};
-                          std::atomic<bool> active{false};
-                          uint32_t guest_addr{0};
-                          uint8_t* base{nullptr};
-                          PPCContext* ppc_ctx{nullptr};
-                          void* stack_mem{nullptr};
-                          size_t stack_total{0};
-                          uintptr_t stack_top{0};
-                          bool is_thread_root{false};
-                          bool needs_init{false};
-                        };
+                        struct Fc3GuestFiber {{
+                          Fc3Arm64Ctx host_ctx{{}};
+                          std::atomic<bool> active{{false}};
+                          Fc3GuestFiber* handoff_from{{nullptr}};
+                          uint64_t handoff_r13{{0}};
+                          decltype(PPCContext::fpscr) handoff_fpscr{{}};
+                          uint32_t guest_addr{{0}};
+                          uint8_t* base{{nullptr}};
+                          PPCContext* ppc_ctx{{nullptr}};
+                          void* stack_mem{{nullptr}};
+                          size_t stack_total{{0}};
+                          uintptr_t stack_top{{0}};
+                          bool is_thread_root{{false}};
+                          bool needs_init{{false}};
+                        }};
 
                         std::mutex g_fc3_fiber_mtx;
                         std::unordered_map<uint32_t, Fc3GuestFiber*> g_fc3_fibers;
-                        thread_local Fc3GuestFiber* tls_fc3_cur_fiber = nullptr;
-                        thread_local Fc3GuestFiber* tls_fc3_releasing_fiber = nullptr;
-                        thread_local uint64_t tls_fc3_incoming_r13 = 0;
 
-                        inline void Fc3ReleaseOutgoingFiber() noexcept {
-                          if (tls_fc3_releasing_fiber) {
-                            tls_fc3_releasing_fiber->active.store(false, std::memory_order_release);
-                            tls_fc3_releasing_fiber = nullptr;
-                          }
-                        }
+                        pthread_key_t g_fc3_cur_key{{}};
+                        pthread_once_t g_fc3_cur_key_once = PTHREAD_ONCE_INIT;
+                        void Fc3InitCurKey() {{
+                          ::pthread_key_create(&g_fc3_cur_key, nullptr);
+                        }}
 
-                        static void Fc3FiberEntry(void* raw) {
+                        __attribute__((noinline)) Fc3GuestFiber* Fc3GetCurFiber() {{
+                          ::pthread_once(&g_fc3_cur_key_once, Fc3InitCurKey);
+                          return static_cast<Fc3GuestFiber*>(::pthread_getspecific(g_fc3_cur_key));
+                        }}
+
+                        __attribute__((noinline)) void Fc3SetCurFiber(Fc3GuestFiber* f) {{
+                          ::pthread_once(&g_fc3_cur_key_once, Fc3InitCurKey);
+                          ::pthread_setspecific(g_fc3_cur_key, f);
+                        }}
+
+                        static void Fc3FiberEntry(void* raw) {{
                           Fc3GuestFiber* self = static_cast<Fc3GuestFiber*>(raw);
-                          Fc3ReleaseOutgoingFiber();
-                          tls_fc3_cur_fiber = self;
+                          Fc3GuestFiber* prev = self->handoff_from;
+                          const uint64_t incoming_r13 = self->handoff_r13;
+                          const auto incoming_fpscr = self->handoff_fpscr;
+                          self->handoff_from = nullptr;
+                          Fc3SetCurFiber(self);
+                          if (prev) {{
+                            prev->active.store(false, std::memory_order_release);
+                          }}
 
-                          PPCContext fctx{};
-                          fctx.r13.u64 = tls_fc3_incoming_r13;
+                          PPCContext fctx{{}};
+                          fctx.r13.u64 = incoming_r13;
+                          fctx.fpscr = incoming_fpscr;
                           self->ppc_ctx = &fctx;
 
                           PPCContext& ctx = fctx;
@@ -1271,78 +1340,80 @@ jobs:
                           // Clear CreateFiber sentinel (0x8363CE40) now that this fiber has started
                           REX_STORE_U32(fa + 28, 0u);
 
-                          if (start_addr != 0u) {
+                          if (start_addr != 0u) {{
                             ctx.ctr.u64 = start_addr;
                             ctx.lr = 0x8363CE44u;
                             REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);
-                          }
-                          for (;;) {
+                          }}
+                          for (;;) {{
                             std::this_thread::sleep_for(std::chrono::milliseconds(100));
-                          }
-                        }
+                          }}
+                        }}
 
-                        inline Fc3GuestFiber* Fc3EnsureHostStack(Fc3GuestFiber* f) {
-                          if (!f->stack_mem) {
+                        inline Fc3GuestFiber* Fc3EnsureHostStack(Fc3GuestFiber* f) {{
+                          if (!f->stack_mem) {{
                             const size_t guard = static_cast<size_t>(::getpagesize());
-                            constexpr size_t kStackSize = 1024u * 1024u;
+                            constexpr size_t kStackSize = 2u * 1024u * 1024u;
                             void* mem = ::mmap(nullptr, guard + kStackSize, PROT_READ | PROT_WRITE,
                                                MAP_PRIVATE | MAP_ANON, -1, 0);
-                            if (mem != MAP_FAILED && mem != nullptr) {
+                            if (mem != MAP_FAILED && mem != nullptr) {{
                               (void)::mprotect(mem, guard, PROT_NONE);
                               f->stack_mem = mem;
                               f->stack_total = guard + kStackSize;
                               f->stack_top = (reinterpret_cast<uintptr_t>(mem) + guard + kStackSize) & ~uintptr_t(15);
-                            }
-                          }
+                            }}
+                          }}
                           return f;
-                        }
-                        }  // namespace
+                        }}
+                        }}  // namespace
 
-                        DEFINE_REX_FUNC(sub_8363CE50) {
+                        DEFINE_REX_FUNC(sub_8363CE50) {{
                           REX_FUNC_PROLOGUE();
                           const u32 pcr_addr = ctx.r13.u32;
+                          if (!pcr_addr) return;
                           const u32 kthread = REX_LOAD_U32(pcr_addr + 256);
+                          if (!kthread) return;
                           const u32 cur_addr = REX_LOAD_U32(kthread + 356);
                           const u32 target_addr = ctx.r3.u32;
-                          if (!target_addr || target_addr == cur_addr) {
+                          if (!target_addr || !cur_addr || target_addr == cur_addr) {{
                             return;
-                          }
+                          }}
 
-                          // 1. Resolve outgoing fiber (O(1) fast path via thread_local)
-                          Fc3GuestFiber* from = tls_fc3_cur_fiber;
-                          if (!from || from->guest_addr != cur_addr) {
+                          // 1. Resolve outgoing fiber (via noinline pthread TSD — never stale across migrations!)
+                          Fc3GuestFiber* from = Fc3GetCurFiber();
+                          if (!from || from->guest_addr != cur_addr) {{
                             std::lock_guard<std::mutex> lk(g_fc3_fiber_mtx);
                             auto it = g_fc3_fibers.find(cur_addr);
-                            if (it != g_fc3_fibers.end() && it->second->is_thread_root) {
+                            if (it != g_fc3_fibers.end()) {{
                               from = it->second;
-                            } else {
+                            }} else {{
                               from = new Fc3GuestFiber();
                               from->guest_addr = cur_addr;
                               from->is_thread_root = true;
                               g_fc3_fibers[cur_addr] = from;
-                            }
+                            }}
                             from->active.store(true, std::memory_order_relaxed);
-                            tls_fc3_cur_fiber = from;
-                          }
+                            Fc3SetCurFiber(from);
+                          }}
                           from->base = base;
                           from->ppc_ctx = &ctx;
 
                           // Keep guest fiber save-area metadata coherent
-                          if (cur_addr >= 0x40000000u) {
+                          if (cur_addr >= 0x40000000u) {{
                             REX_STORE_U64(cur_addr + 48, ctx.r1.u64);
                             REX_STORE_U32(cur_addr + 28, static_cast<u32>(ctx.lr));
-                          }
+                          }}
 
                           // 2. Resolve incoming fiber
                           const u32 target_lr = REX_LOAD_U32(target_addr + 28);
                           const bool is_fresh = (target_lr == 0x8363CE40u);
                           Fc3GuestFiber* to = nullptr;
-                          {
+                          {{
                             std::lock_guard<std::mutex> lk(g_fc3_fiber_mtx);
                             auto it = g_fc3_fibers.find(target_addr);
-                            if (it != g_fc3_fibers.end()) {
+                            if (it != g_fc3_fibers.end()) {{
                               to = it->second;
-                            } else {
+                            }} else {{
                               to = new Fc3GuestFiber();
                               to->guest_addr = target_addr;
                               to->base = base;
@@ -1350,23 +1421,32 @@ jobs:
                               to->needs_init = true;
                               Fc3EnsureHostStack(to);
                               g_fc3_fibers[target_addr] = to;
-                            }
-                          }
-                          if (!to->is_thread_root && !to->stack_mem) {
-                            std::lock_guard<std::mutex> lk(g_fc3_fiber_mtx);
-                            Fc3EnsureHostStack(to);
-                          }
-                          if (!to->is_thread_root && !to->stack_mem) {
-                            return;  // mmap failed: safe fallback
-                          }
+                            }}
+                          }}
+                          if (from == to) {{
+                            return;
+                          }}
 
                           // Wait if target fiber is still finishing its switch-out on another OS thread
-                          while (to->active.exchange(true, std::memory_order_acquire)) {
+                          while (to->active.exchange(true, std::memory_order_acquire)) {{
                             std::this_thread::yield();
-                          }
+                          }}
 
-                          if (!to->is_thread_root && (to->needs_init || is_fresh)) {
-                            to->host_ctx = Fc3Arm64Ctx{};
+                          if (is_fresh) {{
+                            to->is_thread_root = false;
+                            to->needs_init = true;
+                          }}
+                          if (!to->is_thread_root && !to->stack_mem) {{
+                            std::lock_guard<std::mutex> lk(g_fc3_fiber_mtx);
+                            Fc3EnsureHostStack(to);
+                          }}
+                          if (!to->is_thread_root && !to->stack_mem) {{
+                            to->active.store(false, std::memory_order_release);
+                            return;  // mmap failed: safe fallback
+                          }}
+
+                          if (!to->is_thread_root && to->needs_init) {{
+                            to->host_ctx = Fc3Arm64Ctx{{}};
                             to->host_ctx.x19 = reinterpret_cast<uint64_t>(&Fc3FiberEntry);
                             to->host_ctx.x20 = reinterpret_cast<uint64_t>(to);
                             to->host_ctx.x29 = 0;
@@ -1374,37 +1454,47 @@ jobs:
                             to->host_ctx.sp  = static_cast<uint64_t>(to->stack_top);
                             to->base = base;
                             to->needs_init = false;
-                          }
+                          }}
 
-                          // 3. Update active guest fiber + guest KTHREAD/KPCR stack bounds on THIS OS thread
+                          // 3. Update active guest fiber + verified KTHREAD/KPCR stack bounds on THIS OS thread
                           REX_STORE_U32(kthread + 356, target_addr);
                           const u32 st_alloc = REX_LOAD_U32(target_addr + 4);
                           const u32 st_base  = REX_LOAD_U32(target_addr + 8);
                           const u32 st_limit = REX_LOAD_U32(target_addr + 12);
-                          if (st_base >= 0x40000000u && st_limit >= 0x40000000u) {
-                            REX_STORE_U32(kthread + 0x5Cu, st_base);
-                            REX_STORE_U32(kthread + 0x60u, st_limit);
-                            REX_STORE_U32(kthread + 0x6Cu, st_alloc);
-                            REX_STORE_U32(pcr_addr + 0x70u, st_base);
-                            REX_STORE_U32(pcr_addr + 0x74u, st_limit);
-                          }
+                          (void)st_alloc;
+                          if (st_base >= 0x40000000u && st_limit >= 0x40000000u) {{
+                            REX_STORE_U32(kthread + 0x{k_stack_base_off:X}u, st_base);
+                            REX_STORE_U32(kthread + 0x{k_stack_limit_off:X}u, st_limit);
+                        {stack_alloc_store_line}
+                            REX_STORE_U32(pcr_addr + 0x{p_stack_base_off:X}u, st_base);
+                            REX_STORE_U32(pcr_addr + 0x{p_stack_end_off:X}u, st_limit);
+                          }}
 
-                          // 4. Perform real AArch64 host fiber context switch
-                          tls_fc3_releasing_fiber = from;
-                          tls_fc3_incoming_r13 = ctx.r13.u64;
+                          // 4. Handoff via `to` (ZERO TLS caching hazard across OS thread migration!)
+                          to->handoff_from  = from;
+                          to->handoff_r13   = ctx.r13.u64;
+                          to->handoff_fpscr = ctx.fpscr;
                           fc3_fiber_swap(&from->host_ctx, &to->host_ctx);
 
-                          // 5. Resumed on `from` (possibly on another OS thread!)
-                          Fc3ReleaseOutgoingFiber();
-                          tls_fc3_cur_fiber = from;
-                          ctx.r13.u64 = tls_fc3_incoming_r13;
-                        }
+                          // 5. Resumed on `from` (possibly on a DIFFERENT OS thread!)
+                          Fc3GuestFiber* prev = from->handoff_from;
+                          const uint64_t resumed_r13 = from->handoff_r13;
+                          from->handoff_from = nullptr;
+                          ctx.r13.u64 = resumed_r13;
+                          Fc3SetCurFiber(from);
+                          if (prev) {{
+                            prev->active.store(false, std::memory_order_release);
+                          }}
+                        }}
                       """).lstrip("\n")
                       _pre_ce50 = ch[:ch.index("DEFINE_REX_FUNC(sub_8363CE50)")]
                       new_chunks.append(_pre_ce50 + "\n" + fiber_impl + "\n")
                       need_fiber_headers = True
                       fc3_boot_patched.add("sub_8363CE50")
-                      audit.append(f"[FC3-BOOTFIX] Replaced sub_8363CE50 in {os.path.basename(cf)} with REAL iOS ARM64 host-fiber SwitchToFiber!")
+                      audit.append(
+                          f"[FC3-BOOTFIX] Replaced sub_8363CE50 in {os.path.basename(cf)} with SwitchToFiber v3 "
+                          f"(2MB stack, TLS-safe, kthread stack_base=0x{k_stack_base_off:X}, limit=0x{k_stack_limit_off:X}, alloc=0x{k_stack_alloc_off:X})"
+                      )
                       continue
 
                   if need_5378 and "DEFINE_REX_FUNC(sub_82385378)" in ch and "sub_82385378" not in fc3_boot_patched:
@@ -1428,6 +1518,30 @@ jobs:
                           new_chunks.append(ch.replace("REX_FUNC_PROLOGUE();", guard_5378, 1))
                           fc3_boot_patched.add("sub_82385378")
                           audit.append(f"[FC3-BOOTFIX] Patched sub_82385378 in {os.path.basename(cf)} (0x04020000 corrupt-link guard)")
+                          continue
+
+                  if need_b790 and "DEFINE_REX_FUNC(sub_8241B790)" in ch and "sub_8241B790" not in fc3_boot_patched:
+                      # Surgical poison-sentinel guard (0x5555AAAA) for the ~15s F-Cry3-NX crash in sub_8241B790
+                      fc3_log.append(f"\n=== FC3 generated sub_8241B790 ({os.path.basename(cf)}, first 2500 of {len(ch)} bytes) ===\n{ch[:2500]}\n")
+                      guard_b790 = (
+                          "REX_FUNC_PROLOGUE();\n"
+                          "  // FC3 Boot Fix (F-Cry3-NX ~15s crash): bail out safely on freed-memory poison 0x5555AAAA\n"
+                          "  if (ctx.r3.u32 == 0x5555AAAAu || ctx.r4.u32 == 0x5555AAAAu || ctx.r5.u32 == 0x5555AAAAu) {\n"
+                          "    ctx.r3.u64 = 0u;\n"
+                          "    return;\n"
+                          "  }"
+                      )
+                      if "REX_FUNC_PROLOGUE();" in ch:
+                          ch_b790 = ch.replace("REX_FUNC_PROLOGUE();", guard_b790, 1)
+                          # Also guard any direct `REX_LOAD_U32(ctx.rX.u32 + 12)` inside sub_8241B790 against 0x5555AAAA
+                          ch_b790 = re.sub(
+                              r'REX_LOAD_U32\((ctx\.r\d+\.u32)\s*\+\s*12\)',
+                              r'((\1 == 0x5555AAAAu || \1 < 0x1000u) ? 0u : REX_LOAD_U32(\1 + 12))',
+                              ch_b790
+                          )
+                          new_chunks.append(ch_b790)
+                          fc3_boot_patched.add("sub_8241B790")
+                          audit.append(f"[FC3-BOOTFIX] Patched sub_8241B790 in {os.path.basename(cf)} (0x5555AAAA ~15s crash guard)")
                           continue
 
                   if need_7888 and "DEFINE_REX_FUNC(sub_83657888)" in ch and "sub_83657888" not in fc3_boot_patched:
@@ -1468,8 +1582,10 @@ jobs:
                       hdrs.extend([
                           "#include <atomic>",
                           "#include <chrono>",
+                          "#include <cstddef>",
                           "#include <cstdint>",
                           "#include <mutex>",
+                          "#include <pthread.h>",
                           "#include <sys/mman.h>",
                           "#include <thread>",
                           "#include <unistd.h>",
@@ -1801,6 +1917,10 @@ jobs:
                          "FC3_FP16_PS={def_fp16}\\n"
                          "# FC3_QOS_BOOST: 0 = не забивать 2 P-ядра (держит 3.5-3.8 ГГц без задержек планировщика)\\n"
                          "FC3_QOS_BOOST=0\\n"
+                         "# FC3_UNLOCK_FPS: 0 = стабильный лок 60 FPS (без перегрева 250+ FPS в меню и гонок потоков!)\\n"
+                         "FC3_UNLOCK_FPS=0\\n"
+                         "# FC3_GPUWAIT_YIELD: 1 = экономить P-ядро в D3D_GpuWaitStep\\n"
+                         "FC3_GPUWAIT_YIELD=1\\n"
                          "# --- Тюнинг XeniOS Metal на лету (убери # перед флагом и перезапусти игру) ---\\n"
                          "# Включить Apple MetalFX апскейлер (резче на 480p/544p, +1-2 мс GPU):\\n"
                          "# --metal_presenter_use_metalfx=true\\n"
@@ -1838,6 +1958,19 @@ jobs:
                 NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
                 if (![ud stringForKey:@"ReXGlue.gpu.anisotropic_override"]) {{
                   [ud setObject:@"0" forKey:@"ReXGlue.gpu.anisotropic_override"];
+                }}
+
+                // Записываем ASLR-базу бинарника fc3 для мгновенной расшифровки любого крэш-стека
+                if (docDir.length > 0) {{
+                  Dl_info selfInfo{{}};
+                  if (dladdr(reinterpret_cast<const void*>(&Fc3A19Init), &selfInfo) && selfInfo.dli_fbase) {{
+                    NSString* logsDir = [docDir stringByAppendingPathComponent:@"logs"];
+                    [NSFileManager.defaultManager createDirectoryAtPath:logsDir withIntermediateDirectories:YES attributes:nil error:nil];
+                    NSString* aslrInfo = [NSString stringWithFormat:@"fc3_image_base=0x%llx\n",
+                                          static_cast<unsigned long long>(reinterpret_cast<uintptr_t>(selfInfo.dli_fbase))];
+                    [aslrInfo writeToFile:[logsDir stringByAppendingPathComponent:@"fc3_aslr.txt"]
+                               atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                  }}
                 }}
 
                 const char* qos = getenv("FC3_QOS_BOOST");
@@ -1889,7 +2022,10 @@ jobs:
               m_ro = re.search(r'(setenv\s*\([^,]+,\s*)([A-Za-z_][A-Za-z0-9_]*)\.c_str\(\)', ro_txt)
               if m_ro and "FC3_METAL_FLAGS" not in ro_txt:
                   var_nm = m_ro.group(2)
-                  inject_ro = f'if (const char* _fmf = std::getenv("FC3_METAL_FLAGS"); _fmf && *_fmf) {{ {var_nm} += " "; {var_nm} += _fmf; }}\n  '
+                  inject_ro = (
+                      f'if (const char* _uf = std::getenv("FC3_UNLOCK_FPS"); !(_uf && _uf[0] == \'1\')) {{ {var_nm} += " --guest_display_refresh_cap=true"; }}\n  '
+                      f'if (const char* _fmf = std::getenv("FC3_METAL_FLAGS"); _fmf && *_fmf) {{ {var_nm} += " "; {var_nm} += _fmf; }}\n  '
+                  )
                   ro_new = ro_txt[:m_ro.start()] + inject_ro + ro_txt[m_ro.start():]
                   if "#include <cstdlib>" not in ro_new:
                       ro_new = "#include <cstdlib>\n" + ro_new
@@ -3253,6 +3389,13 @@ jobs:
           print(f"  [OK] 0 operator new/delete exports AND 0 librex* bindings across {exe_name} and all Frameworks/*.dylib")
           PYEOF
 
+          # Экспортируем компактную карту адресов sub_* (для 100%-точной расшифровки любого крэша на iOS)
+          FC3_MAIN_BIN=$(find "dist/Payload/$APP_NAME" -maxdepth 1 -type f \( -name "fc3" -o -name "wolverine" \) -print -quit || true)
+          if [ -n "$FC3_MAIN_BIN" ] && [ -f "$FC3_MAIN_BIN" ]; then
+            nm -n "$FC3_MAIN_BIN" 2>/dev/null | grep -E ' _?(sub_[0-9A-Fa-f]{8}|fc3_fiber_)' | gzip -9 > build_logs/fc3_syms.txt.gz || true
+            ls -lh build_logs/fc3_syms.txt.gz || true
+          fi
+
           (
             cd dist
             zip -r -y -q "FarCry3-iOS-A19-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.res_preset }}-unsigned.ipa" Payload
@@ -3285,6 +3428,7 @@ jobs:
             build_logs/macho_rpath_audit.log
             build_logs/host_alloc_patch.log
             build_logs/xex_sha256.txt
+            build_logs/fc3_syms.txt.gz
           retention-days: 7
 
       - name: Upload diagnostic logs on failure

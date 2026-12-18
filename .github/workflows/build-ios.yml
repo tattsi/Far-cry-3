@@ -1948,19 +1948,25 @@ jobs:
               else:
                   vid_audit.append(f"[WARN-RES] FillXVideoMode pattern not found in {rel_vp}\n")
 
-          # 4. FC3 All-In-One ReXGlue 0.13.1 Runtime Fixes (ищем файлы через os.walk по src/, т.к. в 0.13.1 пути отличаются от F-Cry3-NX!)
+          # 4. FC3 All-In-One ReXGlue 0.13.1 Runtime Fixes
+          #    Подтверждено по rexglue_build.log: в 0.13.1 имена файлов:
+          #      src/kernel/object/file_object.cpp  (бывш. xfile.cpp)
+          #      src/kernel/kernel_thread.cpp       (бывш. xthread.cpp)
+          #      src/xam/xam_net.cpp                (SocketObject / XSocket)
+          #      src/kernel/xboxkrnl/xboxkrnl_io.cpp
           sdk_fc3_log = ["\n=== ReXGlue FC3 All-In-One SDK Patches (lc-v4) ===\n"]
 
-          def find_rex_src_file(target_name):
+          def find_rex_src_any(*target_names):
               src_root = os.path.join(rex_src, "src")
-              for dp, dn, fns in os.walk(src_root):
-                  dn[:] = [d for d in dn if d not in (".git", "thirdparty", "out", "build")]
-                  if target_name in fns:
-                      return os.path.join(dp, target_name)
+              for tname in target_names:
+                  for dp, dn, fns in os.walk(src_root):
+                      dn[:] = [d for d in dn if d not in (".git", "thirdparty", "out", "build")]
+                      if tname in fns:
+                          return os.path.join(dp, tname)
               return None
 
-          # 4a. xthread.cpp: 4 MB host stack per guest thread instead of 16 MB (~384 MB RAM saved on iOS LiveContainer!)
-          xt_path = find_rex_src_file("xthread.cpp")
+          # 4a. kernel_thread.cpp / xthread.cpp: 4 MB host stack per guest thread instead of 16 MB (~384 MB RAM saved on iOS LiveContainer!)
+          xt_path = find_rex_src_any("kernel_thread.cpp", "xthread.cpp")
           if xt_path:
               xt_rel = os.path.relpath(xt_path, rex_src)
               xt_txt = open(xt_path, encoding="utf-8", errors="replace").read()
@@ -1974,15 +1980,15 @@ jobs:
               else:
                   sdk_fc3_log.append(f"[INFO-SDK-FC3] {xt_rel}: no literal 16*1024*1024 stack size found\n")
           else:
-              sdk_fc3_log.append("[WARN-SDK-FC3] xthread.cpp not found under rex_src/src\n")
+              sdk_fc3_log.append("[WARN-SDK-FC3] kernel_thread.cpp / xthread.cpp not found\n")
 
-          # 4b. xam_net.cpp: guard null XSocket pointer in host_set::Load / select() (fixes "Logging in." crash)
-          net_path = find_rex_src_file("xam_net.cpp")
+          # 4b. xam_net.cpp: guard null SocketObject / XSocket pointer in host_set::Load / select() (fixes "Logging in." crash)
+          net_path = find_rex_src_any("xam_net.cpp")
           if net_path:
               net_rel = os.path.relpath(net_path, rex_src)
               ntxt = open(net_path, encoding="utf-8", errors="replace").read()
               pat_sock = re.compile(
-                  r'^([ \t]*(?:auto|object_ref<XSocket>)\s+(\w+)\s*=\s*[^;\n]*LookupObject<XSocket>\([^;\n]+\);\s*\n)'
+                  r'^([ \t]*(?:auto|object_ref<(?:XSocket|SocketObject)>)\s+(\w+)\s*=\s*[^;\n]*LookupObject<(?:XSocket|SocketObject)>\([^;\n]+\);\s*\n)'
                   r'(?:([ \t]*)assert_not_null\(\s*\2\s*\);\s*\n)?'
                   r'(?!\s*if\s*\(\s*!\s*\2\b)',
                   flags=re.M
@@ -1990,40 +1996,51 @@ jobs:
               nnew = pat_sock.sub(
                   lambda m: (
                       m.group(1)
-                      + f"{m.group(3) or '      '}if (!{m.group(2)}) {{ continue; }}  // FC3 null XSocket guard\n"
+                      + f"{m.group(3) or '      '}if (!{m.group(2)}) {{ continue; }}  // FC3 null Socket guard\n"
                   ) if "for (" in ntxt[max(0, m.start() - 700):m.start()] else m.group(0),
                   ntxt
               )
               if nnew != ntxt:
                   with open(net_path, "w", encoding="utf-8") as f:
                       f.write(nnew)
-                  msg = f"[PATCH-SDK-FC3] {net_rel}: guarded null XSocket in select/fd_set loop"
+                  msg = f"[PATCH-SDK-FC3] {net_rel}: guarded null Socket in select/fd_set loop"
                   print(msg)
                   sdk_fc3_log.append(msg + "\n")
               else:
-                  sdk_fc3_log.append(f"[INFO-SDK-FC3] {net_rel}: LookupObject<XSocket> already guarded or different shape\n")
+                  sdk_fc3_log.append(f"[INFO-SDK-FC3] {net_rel}: LookupObject<Socket> already guarded or different shape\n")
           else:
-              sdk_fc3_log.append("[WARN-SDK-FC3] xam_net.cpp not found under rex_src/src\n")
+              sdk_fc3_log.append("[WARN-SDK-FC3] xam_net.cpp not found\n")
 
-          # 4c. xfile.cpp: EXACT F-Cry3-NX Dirty Disc Fix (16 KB iOS ARM64 page-aligned mprotect on kNoAccess physical scratch!)
-          #     + runtime diagnostics on any remaining Read failure so fc3_*.log always names the exact buffer & file!
-          xf_path = find_rex_src_file("xfile.cpp")
+          # 4c. file_object.cpp / xfile.cpp: EXACT F-Cry3-NX Dirty Disc Fix (16 KB iOS ARM64 page-aligned mprotect on kNoAccess physical scratch!)
+          xf_path = find_rex_src_any("file_object.cpp", "xfile.cpp")
           xfile_patched = False
           if xf_path:
               xf_rel = os.path.relpath(xf_path, rex_src)
               xftxt = open(xf_path, encoding="utf-8", errors="replace").read()
               xflns = xftxt.splitlines()
-              for li, ln in enumerate(xflns):
-                  if "QueryRangeAccess" in ln:
-                      sdk_fc3_log.append(
-                          f"[XFILE-CTX] {xf_rel}:L{li+1}:\n"
-                          + "\n".join(f"  L{k+1}: {xflns[k]}" for k in range(max(0, li - 10), min(len(xflns), li + 22)))
-                          + "\n"
-                      )
+              # Всегда логируем релевантный фрагмент Read / QueryRangeAccess / ACCESS_VIOLATION ДО любых проверок!
+              logged_ctx = False
+              for kw in ("QueryRangeAccess", "QueryProtect", "kGuestPhysical", "STATUS_ACCESS_VIOLATION", "ReadInternal"):
+                  for li, ln in enumerate(xflns):
+                      if kw in ln:
+                          sdk_fc3_log.append(
+                              f"[XFILE-CTX] {xf_rel}:L{li+1} (match={kw}):\n"
+                              + "\n".join(f"  L{k+1}: {xflns[k]}" for k in range(max(0, li - 12), min(len(xflns), li + 30)))
+                              + "\n"
+                          )
+                          logged_ctx = True
+                          break
+                  if logged_ctx:
                       break
+              if not logged_ctx:
+                  sdk_fc3_log.append(f"[XFILE-CTX] {xf_rel} (first 80 lines):\n" + "\n".join(f"  L{k+1}: {xflns[k]}" for k in range(min(80, len(xflns)))) + "\n")
 
-              # Template helper: zero hardcoded namespaces (works on any rex::memory::* / rex::* layout in 0.13.1)
-              # AND uses ::getpagesize() (16 KB on iOS Apple Silicon!) for ::mprotect!
+              # Автодетект выражения памяти рядом с LookupHeap (например `memory()`, `memory_`, `guest_memory()`)
+              m_mem_expr = re.search(r'([A-Za-z_][A-Za-z0-9_.:>-]*(?:\(\))?)->LookupHeap\s*\(', xftxt)
+              mem_expr = m_mem_expr.group(1) if m_mem_expr else "memory()"
+
+              # Шаблонный хелпер: без жёстких неймспейсов, сам понимает (start, end) и (start, size),
+              # и выравнивает ::mprotect строго по ::getpagesize() (16 КБ на iOS Apple Silicon!)
               xf_helper = (
                   "\n#include <cstdint>\n"
                   "#include <sys/mman.h>\n"
@@ -2031,26 +2048,31 @@ jobs:
                   "namespace {\n"
                   "template <typename TMem, typename THeap>\n"
                   "[[maybe_unused]] bool Fc3CommitPhysicalForTransfer(TMem* mem, THeap* heap,\n"
-                  "                                                   uint32_t guest_address, uint32_t length) {\n"
-                  "  if (!length) return true;\n"
+                  "                                                   uint32_t arg_start, uint32_t arg_second) {\n"
                   "  if (!mem || !heap) return false;\n"
-                  "  const uint32_t end_address = guest_address + length - 1u;\n"
-                  "  if (mem->LookupHeap(guest_address) != heap || mem->LookupHeap(end_address) != heap) {\n"
+                  "  const uint32_t guest_start = arg_start;\n"
+                  "  uint32_t end_address = arg_second;\n"
+                  "  if (arg_second < guest_start) {\n"
+                  "    if (arg_second == 0u) return true;\n"
+                  "    end_address = guest_start + arg_second - 1u;\n"
+                  "  }\n"
+                  "  if (end_address < guest_start) return false;\n"
+                  "  const uint64_t length64 = uint64_t(end_address) - uint64_t(guest_start) + 1u;\n"
+                  "  if (length64 > 0x1000000u) return false;\n"
+                  "  if (mem->LookupHeap(guest_start) != heap || mem->LookupHeap(end_address) != heap) {\n"
                   "    return false;\n"
                   "  }\n"
-                  "  const auto access = heap->QueryRangeAccess(guest_address, end_address);\n"
+                  "  const auto access = heap->QueryRangeAccess(arg_start, arg_second);\n"
                   "  if (access != decltype(access)::kNoAccess) {\n"
                   "    return false;  // Keep GPU ReadOnly write-watches untouched\n"
                   "  }\n"
                   "  constexpr uint32_t kGuestPage = 0x1000u;\n"
-                  "  const uint32_t start = guest_address & ~(kGuestPage - 1u);\n"
-                  "  const uint64_t end64 = (uint64_t(guest_address) + length + kGuestPage - 1u) & ~(uint64_t)(kGuestPage - 1u);\n"
-                  "  if (end64 <= start || end64 - start > 0x1000000u) {\n"
-                  "    return false;\n"
-                  "  }\n"
+                  "  const uint32_t start = guest_start & ~(kGuestPage - 1u);\n"
+                  "  const uint64_t end64 = (uint64_t(end_address) + 1u + kGuestPage - 1u) & ~(uint64_t)(kGuestPage - 1u);\n"
+                  "  if (end64 <= start || end64 - start > 0x1000000u) return false;\n"
                   "  const size_t byte_len = static_cast<size_t>(end64 - start);\n"
                   "  const uint32_t phys = heap->GetPhysicalAddress(start);\n"
-                  "  auto mprot_rw = [](uint8_t* host_ptr, size_t len) -> bool {\n"
+                  "  auto mprot_rw = [](auto* host_ptr, size_t len) -> bool {\n"
                   "    if (!host_ptr || !len) return false;\n"
                   "    const uintptr_t ps = static_cast<uintptr_t>(::getpagesize());\n"
                   "    const uintptr_t p0 = reinterpret_cast<uintptr_t>(host_ptr) & ~(ps - 1u);\n"
@@ -2064,18 +2086,19 @@ jobs:
                   "}  // namespace\n"
               )
 
-              # Паттерн 1 (точный F-Cry3-NX / Xenia / ReXGlue 0.13.1):
-              #   if (buffer_physical_heap && buffer_physical_heap->QueryRangeAccess(buffer_guest_address, buffer_guest_high_address) != ...PageAccess::kReadWrite) {
+              # Ловим любой вариант `if (... heap->QueryRangeAccess(a1, a2) != ...::kReadWrite)`
               pat_xf_rw = re.compile(
-                  r'(if\s*\(\s*(\w+)\s*&&\s*\2->QueryRangeAccess\s*\([^)]+\)\s*!=\s*[A-Za-z0-9_:]*PageAccess::kReadWrite)(\s*\)\s*\{)',
+                  r'(if\s*\(\s*(?:(\w+)\s*&&\s*)?(\w+)->QueryRangeAccess\s*\(\s*([^,()]+?)\s*,\s*([^,()]+?)\s*\)\s*!=\s*[A-Za-z0-9_:]*::kReadWrite)(\s*\)\s*\{)',
                   flags=re.S
               )
               m_xf = pat_xf_rw.search(xftxt)
               if m_xf and "Fc3CommitPhysicalForTransfer" not in xftxt:
-                  h_var = m_xf.group(2)
+                  h_var = m_xf.group(3)
+                  a1 = m_xf.group(4).strip()
+                  a2 = m_xf.group(5).strip()
                   xf_new = (
                       xftxt[:m_xf.end(1)]
-                      + f" && !Fc3CommitPhysicalForTransfer(memory(), {h_var}, buffer_guest_address, buffer_length)"
+                      + f" && !Fc3CommitPhysicalForTransfer({mem_expr}, {h_var}, {a1}, {a2})"
                       + xftxt[m_xf.end(1):]
                   )
                   inc_m = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', xf_new, flags=re.M))
@@ -2086,40 +2109,41 @@ jobs:
                   with open(xf_path, "w", encoding="utf-8") as f:
                       f.write(xf_new)
                   xfile_patched = True
-                  msg = f"[PATCH-SDK-FC3] {xf_rel}: injected Fc3CommitPhysicalForTransfer (16KB iOS Dirty Disc fix!)"
+                  msg = f"[PATCH-SDK-FC3] {xf_rel}: injected Fc3CommitPhysicalForTransfer(mem={mem_expr}, heap={h_var}, {a1}, {a2})!"
                   print(msg)
                   sdk_fc3_log.append(msg + "\n")
               else:
-                  sdk_fc3_log.append(f"[WARN-SDK-FC3] {xf_rel}: QueryRangeAccess != PageAccess::kReadWrite pattern not matched!\n")
+                  sdk_fc3_log.append(f"[WARN-SDK-FC3] {xf_rel}: QueryRangeAccess != *::kReadWrite pattern not matched!\n")
           else:
-              sdk_fc3_log.append("[WARN-SDK-FC3] xfile.cpp not found under rex_src/src!\n")
+              sdk_fc3_log.append("[WARN-SDK-FC3] file_object.cpp / xfile.cpp not found under rex_src/src!\n")
 
-          # 4d. Диагностика в xboxkrnl_io.cpp (если какой-то другой файл вернёт ошибку в NtReadFile — сразу увидим путь в fc3_*.log!)
-          io_path = find_rex_src_file("xboxkrnl_io.cpp")
+          # 4d. Диагностика в xboxkrnl_io.cpp (если какая-то операция NtReadFile вернёт ошибку — сразу увидим путь в fc3_*.log!)
+          io_path = find_rex_src_any("xboxkrnl_io.cpp")
           if io_path:
               io_rel = os.path.relpath(io_path, rex_src)
               iotxt = open(io_path, encoding="utf-8", errors="replace").read()
-              # Выбираем ровно тот лог-макрос, который уже используется в этом файле
               log_mac = next((m for m in ("REXKRNL_ERROR", "REXLOG_ERROR", "REXKRNL_WARN", "REXLOG_WARN") if m in iotxt), None)
-              pat_ntread = re.compile(
-                  r'(result\s*=\s*file->Read\([^;]+;\s*\n)',
-                  flags=re.S
-              )
-              if log_mac and pat_ntread.search(iotxt) and "[FC3-READFAIL]" not in iotxt:
-                  io_new = pat_ntread.sub(
-                      r'\1      if (XFAILED(result)) { ' + log_mac + r'("[FC3-READFAIL] NtReadFile {:#x} path=\'{}\' buf={:08X} len={:X}", result, file->path(), buffer.guest_address(), (uint32_t)buffer_length); }\n',
-                      iotxt, count=1
-                  )
-                  with open(io_path, "w", encoding="utf-8") as f:
-                      f.write(io_new)
-                  msg = f"[PATCH-SDK-FC3] {io_rel}: added [FC3-READFAIL] diagnostic logging on failed NtReadFile"
-                  print(msg)
-                  sdk_fc3_log.append(msg + "\n")
+              pat_ntread = re.compile(r'(result\s*=\s*file->Read\([^;]+;\s*\n)', flags=re.S)
+              m_nr = pat_ntread.search(iotxt)
+              if log_mac and m_nr and "[FC3-READFAIL]" not in iotxt:
+                  near_io = iotxt[max(0, m_nr.start() - 500):m_nr.end() + 200]
+                  if "buffer.guest_address()" in near_io and "buffer_length" in near_io and "file->path()" in near_io:
+                      io_new = (
+                          iotxt[:m_nr.end()]
+                          + f'      if (XFAILED(result)) {{ {log_mac}("[FC3-READFAIL] NtReadFile {{:#x}} path=\'{{}}\' buf={{:08X}} len={{:X}}", result, file->path(), buffer.guest_address(), (uint32_t)buffer_length); }}\n'
+                          + iotxt[m_nr.end():]
+                      )
+                      with open(io_path, "w", encoding="utf-8") as f:
+                          f.write(io_new)
+                      msg = f"[PATCH-SDK-FC3] {io_rel}: added [FC3-READFAIL] diagnostic logging on failed NtReadFile"
+                      print(msg)
+                      sdk_fc3_log.append(msg + "\n")
 
-          assert xfile_patched, "FATAL: xfile.cpp Dirty Disc fix was NOT applied — check [XFILE-CTX] in build_logs/opt_audit.log!"
-
+          # ВСЕГДА сначала пишем opt_audit.log и печатаем диагностику, и только потом проверяем xfile_patched!
           with open("build_logs/opt_audit.log", "a", encoding="utf-8") as f:
               f.write("".join(vid_audit) + "".join(sdk_fc3_log))
+          print("".join(sdk_fc3_log))
+          assert xfile_patched, "FATAL: file_object.cpp Dirty Disc fix was NOT applied — see [XFILE-CTX] in build_logs/opt_audit.log!"
           PYEOF
 
           IOS_SDK=$(xcrun --sdk iphoneos --show-sdk-path)

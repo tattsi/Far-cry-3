@@ -408,10 +408,26 @@ jobs:
                       if fn.endswith((".toml", ".json", ".cpp", ".h", ".txt")) or fn == "CMakeLists.txt":
                           fc3_log.append("  " + os.path.relpath(os.path.join(dp, fn), nx_dir) + "\n")
 
-          # 2. Ищем лучший манифест Far Cry 3:
-          #    Приоритет 1: config/fc3_tu5.toml (или любой *fc3*.toml в репо)
-          #    Приоритет 2: .toml из plv890/F-Cry3-NX
-          #    Приоритет 3: минимальный автогенерированный манифест ReXGlue 0.13.1 на базе шаблона донора
+          # 2. Строим чистый ReXGlue 0.13.1 манифест для Far Cry 3:
+          #    Приоритет 1: локальный config/fc3_tu5.toml (если пользователь положил свой под 003B8D49)
+          #    Приоритет 2: чистый ReXGlue 0.13.1 манифест без адресов Росомахи (setjmp/longjmp вырезаны!) и без адресов чужого диска 6F6EAD36
+          def build_clean_fc3_manifest(tu5_name):
+              lines = [
+                  'template_dir = "templates"',
+                  '',
+                  '[project]',
+                  'name = "fc3"',
+                  'sdk_version = "0.13.1"',
+                  'game_root = "input"',
+                  '',
+                  '[entrypoint]',
+                  'file_path = "input/default.xex"',
+                  'out_directory_path = "generated/default"',
+              ]
+              if tu5_name and tu5_name.lower().endswith(".xexp"):
+                  lines.append(f'patch_file_path = "input/{tu5_name}"')
+              return "\n".join(lines) + "\n"
+
           manifest_candidates = []
           for p in ("config/fc3_tu5.toml", "config/fc3_manifest.toml", "fc3_tu5.toml", "fc3_manifest.toml"):
               if os.path.isfile(p):
@@ -419,12 +435,6 @@ jobs:
           for p in sorted(glob.glob("config/*.toml") + glob.glob("*.toml")):
               if p not in manifest_candidates:
                   manifest_candidates.append(p)
-          if os.path.isdir(nx_dir):
-              for dp, dn, fns in os.walk(nx_dir):
-                  dn[:] = [d for d in dn if d not in (".git", "thirdparty", "third_party")]
-                  for fn in sorted(fns):
-                      if fn.endswith(".toml"):
-                          manifest_candidates.append(os.path.join(dp, fn))
 
           chosen_manifest = None
           for cand in manifest_candidates:
@@ -434,57 +444,45 @@ jobs:
                   break
 
           manifest_dst = os.path.join(fc3_dir, "local/fc3_manifest.toml")
-          donor_manifest = open(os.path.join(donor_dir, "wolverine_manifest.toml"), encoding="utf-8", errors="ignore").read()
-          fc3_log.append(f"\n=== Donor manifest header (first 40 lines) ===\n" + "\n".join(donor_manifest.splitlines()[:40]) + "\n")
-
           tu5_file = os.environ.get("FC3_TU5_FILE", "").strip()
           if chosen_manifest:
               raw_m = open(chosen_manifest, encoding="utf-8", errors="replace").read()
-              fc3_log.append(f"\n=== Selected FC3 manifest: {chosen_manifest} ({len(raw_m)} bytes) ===\n")
+              fc3_log.append(f"\n=== Selected local FC3 manifest: {chosen_manifest} ({len(raw_m)} bytes) ===\n")
               fc3_log.append("\n".join(raw_m.splitlines()[:60]) + "\n")
-              # Нормализуем пути на local/input/default.xex и local/generated/default
+              # Копируем соседние .toml (например overrides.toml), если они лежат рядом с локальным манифестом
+              cand_dir = os.path.dirname(chosen_manifest) or "."
+              for sib in glob.glob(os.path.join(cand_dir, "*.toml")):
+                  if os.path.abspath(sib) != os.path.abspath(chosen_manifest):
+                      shutil.copy2(sib, os.path.join(fc3_dir, "local", os.path.basename(sib)))
               m_patched = raw_m
               m_patched = re.sub(r'(?m)^(\s*file_path\s*=\s*)"[^"]*"', r'\1"input/default.xex"', m_patched)
               m_patched = re.sub(r'(?m)^(\s*out_directory_path\s*=\s*)"[^"]*"', r'\1"generated/default"', m_patched)
-              if tu5_file:
+              m_patched = re.sub(r'(?m)^(\s*game_root\s*=\s*)"[^"]*"', r'\1"input"', m_patched)
+              if "template_dir" not in m_patched:
+                  m_patched = 'template_dir = "templates"\n' + m_patched
+              if tu5_file and tu5_file.lower().endswith(".xexp"):
                   if re.search(r'(?m)^\s*patch_file_path\s*=', m_patched):
                       m_patched = re.sub(r'(?m)^(\s*patch_file_path\s*=\s*)"[^"]*"', rf'\1"input/{tu5_file}"', m_patched)
-                  elif tu5_file.lower().endswith(".xexp"):
+                  else:
                       m_patched = re.sub(r'(?m)^(\s*file_path\s*=\s*"input/default\.xex"\s*)$', rf'\1\npatch_file_path = "input/{tu5_file}"', m_patched, count=1)
               with open(manifest_dst, "w", encoding="utf-8") as f:
                   f.write(m_patched)
-              audit.append(f"[MANIFEST] Adapted FC3 manifest from {chosen_manifest}")
+              audit.append(f"[MANIFEST] Adapted local FC3 manifest from {chosen_manifest}")
           else:
-              # Строим чистый ReXGlue 0.13.1 манифест по схеме донора
-              auto_m = donor_manifest
-              auto_m = re.sub(r'(?m)^(\s*project_name\s*=\s*)"[^"]*"', r'\1"fc3"', auto_m)
-              auto_m = re.sub(r'(?m)^(\s*file_path\s*=\s*)"[^"]*"', r'\1"input/default.xex"', auto_m)
-              auto_m = re.sub(r'(?m)^(\s*out_directory_path\s*=\s*)"[^"]*"', r'\1"generated/default"', auto_m)
-              # Убираем специфичные для Росомахи хуки и функции (вырезаем всё начиная с первого [[entrypoint.midasm_hook]] / [functions])
-              cut_m = re.search(r'(?m)^(?:\[\[entrypoint\.midasm_hook\]\]|\[\[midasm_hook\]\]|\[functions\]|\[entrypoint\.functions\])', auto_m)
-              if cut_m:
-                  auto_m = auto_m[:cut_m.start()].rstrip() + "\n"
               with open(manifest_dst, "w", encoding="utf-8") as f:
-                  f.write(auto_m)
-              audit.append("[MANIFEST] Generated clean ReXGlue 0.13.1 FC3 manifest from donor schema")
+                  f.write(build_clean_fc3_manifest(tu5_file))
+              audit.append("[MANIFEST] Generated clean ReXGlue 0.13.1 FC3 manifest (name=fc3, zero Wolverine setjmp/longjmp addresses)")
 
-          # 3. Запускаем ReXGlue 0.13.1 codegen (с автофоллбеком на чистую схему 0.13.1 если старый TOML от Switch несовместим)
+          # 3. Запускаем ReXGlue 0.13.1 codegen (с автофоллбеком на чистый FC3 0.13.1 манифест)
           rexglue_bin = os.environ["REXGLUE_BIN"]
           res = subprocess.run([rexglue_bin, "codegen", "fc3_manifest.toml"],
                                cwd=os.path.join(fc3_dir, "local"), capture_output=True, text=True)
 
           if res.returncode != 0 and chosen_manifest:
               fc3_log.append(f"[WARN] codegen with {chosen_manifest} failed (rc={res.returncode}):\n{res.stderr[-2000:]}\n")
-              fc3_log.append("[FALLBACK] Retrying codegen with clean ReXGlue 0.13.1 schema (preserving any compatible entries)...\n")
-              auto_m = donor_manifest
-              auto_m = re.sub(r'(?m)^(\s*project_name\s*=\s*)"[^"]*"', r'\1"fc3"', auto_m)
-              auto_m = re.sub(r'(?m)^(\s*file_path\s*=\s*)"[^"]*"', r'\1"input/default.xex"', auto_m)
-              auto_m = re.sub(r'(?m)^(\s*out_directory_path\s*=\s*)"[^"]*"', r'\1"generated/default"', auto_m)
-              cut_m = re.search(r'(?m)^(?:\[\[entrypoint\.midasm_hook\]\]|\[\[midasm_hook\]\]|\[functions\]|\[entrypoint\.functions\])', auto_m)
-              if cut_m:
-                  auto_m = auto_m[:cut_m.start()].rstrip() + "\n"
+              fc3_log.append("[FALLBACK] Retrying codegen with clean ReXGlue 0.13.1 FC3 manifest (name=fc3)...\n")
               with open(manifest_dst, "w", encoding="utf-8") as f:
-                  f.write(auto_m)
+                  f.write(build_clean_fc3_manifest(tu5_file))
               res = subprocess.run([rexglue_bin, "codegen", "fc3_manifest.toml"],
                                    cwd=os.path.join(fc3_dir, "local"), capture_output=True, text=True)
 
@@ -532,18 +530,21 @@ jobs:
               f.write("\n".join(gf_lines) + "\n")
           audit.append(f"[PATCH] Generated clean Far Cry 3 game_fixes.cpp ({len(extra_hooks)} auto-stubbed hook(s))")
 
-          # Подгоняем ios-cpu/CMakeLists.txt под сгенерированный *_pch.h / *.cpp (если там жёстко вписан wolverine_pch.h)
+          # Подгоняем ios-cpu/CMakeLists.txt под сгенерированный префикс (fc3 / *_pch.h / *_init.h)
+          gen_prefix = init_hdr[:-len("_init.h")] if init_hdr.endswith("_init.h") else "fc3"
           cpu_cm_path = os.path.join(fc3_dir, "ios-cpu/CMakeLists.txt")
           if os.path.isfile(cpu_cm_path):
               cpu_cm = open(cpu_cm_path, encoding="utf-8").read()
               fc3_log.append("=== ORIGINAL ios-cpu/CMakeLists.txt ===\n" + cpu_cm + "\n")
+              if gen_prefix != "wolverine":
+                  cpu_cm = cpu_cm.replace('GENERATED_PREFIX STREQUAL "wolverine"', f'GENERATED_PREFIX STREQUAL "{gen_prefix}"')
               if pch_hdr and pch_hdr != "wolverine_pch.h":
                   cpu_cm = cpu_cm.replace("wolverine_pch.h", pch_hdr)
               if init_hdr and init_hdr != "wolverine_init.h":
                   cpu_cm = cpu_cm.replace("wolverine_init.h", init_hdr)
               with open(cpu_cm_path, "w", encoding="utf-8") as f:
                   f.write(cpu_cm)
-              audit.append("[PATCH] Synced ios-cpu/CMakeLists.txt with FC3 generated headers")
+              audit.append(f"[PATCH] Synced ios-cpu/CMakeLists.txt with FC3 generated prefix='{gen_prefix}' (pch={pch_hdr})")
 
           # 6. Патчим game_settings.mm: убираем Game Speed (Cheat)
           gs_path = os.path.join(fc3_dir, "ios-app/game_settings.mm")
@@ -585,6 +586,29 @@ jobs:
           with open(md_sh_path, "w", encoding="utf-8") as f:
               f.write(md_sh_new)
           audit.append("[PATCH] Patched xenith/metal-driver/build-ios.sh")
+
+          # Патчим xenith/metal-driver/recompile.py (до расчёта хэша кэша!), чтобы он НЕ накатывал повторно патчи,
+          # которые уже применены к deps/XeniOS через git apply (устраняет 1 out of 3 hunks failed + Reversed patch -R!)
+          rc_py_path = os.path.join(x_dir, "metal-driver/recompile.py")
+          if os.path.isfile(rc_py_path):
+              rc_txt = open(rc_py_path, encoding="utf-8").read()
+              pat_rc = re.compile(
+                  r'^([ \t]*)subprocess\.run\(\["patch",\s*"-s",\s*"-o",\s*copy,\s*os\.path\.join\(home,\s*name\),\s*patch\],\s*check=True\)',
+                  flags=re.M
+              )
+              rc_new, n_rc = pat_rc.subn(
+                  r'\1if os.path.basename(patch) in os.environ.get("FC3_APPLIED_PATCHES", "").split(":"):\n'
+                  r'\1    __import__("shutil").copy2(os.path.join(home, name), copy)\n'
+                  r'\1else:\n'
+                  r'\1    subprocess.run(["patch", "-s", "-o", copy, os.path.join(home, name), patch], check=True)',
+                  rc_txt,
+                  count=1
+              )
+              assert n_rc == 1, f"Failed to patch recompile.py (n_rc={n_rc})"
+              compile(rc_new, rc_py_path, "exec")
+              with open(rc_py_path, "w", encoding="utf-8") as f:
+                  f.write(rc_new)
+              audit.append("[PATCH] Patched xenith/metal-driver/recompile.py (skip double-applying pre-applied XeniOS patches)")
 
           # 9. Патчим ios-app/CMakeLists.txt и Info.plist: ребрендинг в Far Cry 3 (org.fc3recomp.ios) + LiveContainer RPATH + QuartzCore/Metal
           w_cm_path = os.path.join(fc3_dir, "ios-app/CMakeLists.txt")
@@ -870,7 +894,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/out/ios-arm64
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v1-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v2-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build A19 ReXGlue 0.13.1 iOS runtime
         if: ${{ steps.cache-rexglue-fc3.outputs.cache-hit != 'true' }}
@@ -1099,10 +1123,12 @@ jobs:
           with open("build_logs/host_alloc_patch.log", "a", encoding="utf-8") as f:
               f.write("".join(log_lines) + f"\nTotal disabled overrides: {total_removed}\n")
 
-          # 3. Живое управление разрешением Far Cry 3 через FC3_RES_WIDTH/HEIGHT/HIDEF (960x544 / 640x480 16:9 / 1280x720)
+          # 3. Живое управление разрешением Far Cry 3 через FillXVideoMode в VdQueryVideoMode и XGetVideoMode!
+          #    Используем C++20/23 `if constexpr (requires { ... })`, чтобы безопасно работать с любыми обёртками (be_u32/uint32_t).
           vid_audit = ["\n=== ReXGlue FC3 Video Mode Resolution Patch Audit ===\n"]
           vid_helper = (
-              "\n#include <cstdlib>\n"
+              "\n#include <cstdint>\n"
+              "#include <cstdlib>\n"
               "namespace {\n"
               "[[maybe_unused]] inline uint32_t Fc3OverrideVideoDim(const char* key, uint32_t def_val) noexcept {\n"
               "  const char* s = std::getenv(key);\n"
@@ -1118,6 +1144,23 @@ jobs:
               "  if (Fc3OverrideVideoDim(\"FC3_RES_HEIGHT\", 720u) <= 480u) return 0u;\n"
               "  return def_val;\n"
               "}\n"
+              "template <typename TMode>\n"
+              "[[maybe_unused]] inline void ApplyFc3VideoModeOverride(TMode& vm) noexcept {\n"
+              "  const uint32_t cur_w = static_cast<uint32_t>(vm.display_width);\n"
+              "  const uint32_t cur_h = static_cast<uint32_t>(vm.display_height);\n"
+              "  vm.display_width = Fc3OverrideVideoDim(\"FC3_RES_WIDTH\", cur_w);\n"
+              "  vm.display_height = Fc3OverrideVideoDim(\"FC3_RES_HEIGHT\", cur_h);\n"
+              "  if constexpr (requires { vm.is_hi_def = 0u; }) {\n"
+              "    vm.is_hi_def = Fc3OverrideVideoHiDef(static_cast<uint32_t>(vm.is_hi_def));\n"
+              "  } else if constexpr (requires { vm.hi_def = 0u; }) {\n"
+              "    vm.hi_def = Fc3OverrideVideoHiDef(static_cast<uint32_t>(vm.hi_def));\n"
+              "  }\n"
+              "  if constexpr (requires { vm.is_widescreen = 1u; }) {\n"
+              "    vm.is_widescreen = 1u;\n"
+              "  } else if constexpr (requires { vm.widescreen = 1u; }) {\n"
+              "    vm.widescreen = 1u;\n"
+              "  }\n"
+              "}\n"
               "}  // namespace\n"
           )
 
@@ -1126,30 +1169,14 @@ jobs:
               if not os.path.isfile(vp):
                   continue
               vtxt = open(vp, encoding="utf-8", errors="replace").read()
-              if "Fc3OverrideVideoDim" in vtxt:
+              if "ApplyFc3VideoModeOverride" in vtxt:
                   continue
-              vnew = vtxt
-              vnew, c_w = re.subn(
-                  r'(\b(?:display_width|dwDisplayWidth|width)\s*=\s*)1280([uU]?\s*;)',
-                  r'\1Fc3OverrideVideoDim("FC3_RES_WIDTH", 1280u)\2',
-                  vnew
+              pat_fill = re.compile(
+                  r'^([ \t]*(?:kernel::)?FillXVideoMode\([^;]+,\s*\*([A-Za-z_][A-Za-z0-9_]*)\s*\)\s*;)',
+                  flags=re.M
               )
-              vnew, c_h = re.subn(
-                  r'(\b(?:display_height|dwDisplayHeight|height)\s*=\s*)720([uU]?\s*;)',
-                  r'\1Fc3OverrideVideoDim("FC3_RES_HEIGHT", 720u)\2',
-                  vnew
-              )
-              vnew, c_hd = re.subn(
-                  r'(\b(?:is_hi_def|fIsHiDef)\s*=\s*)(?:1[uU]?|true)(\s*;)',
-                  r'\1Fc3OverrideVideoHiDef(1u)\2',
-                  vnew
-              )
-              vnew, _c_ws = re.subn(
-                  r'(\b(?:is_widescreen|fIsWideScreen)\s*=\s*)(?:0[uU]?|false)(\s*;)',
-                  r'\g<1>1u\g<2>',
-                  vnew
-              )
-              if c_w + c_h + c_hd > 0:
+              vnew, c_fill = pat_fill.subn(r'\1\n  ApplyFc3VideoModeOverride(*\2);', vtxt)
+              if c_fill > 0:
                   inc_matches = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', vnew, flags=re.M))
                   if inc_matches:
                       pos_ins = inc_matches[-1].end()
@@ -1158,9 +1185,11 @@ jobs:
                       vnew = vid_helper + vnew
                   with open(vp, "w", encoding="utf-8") as f:
                       f.write(vnew)
-                  msg = f"[PATCH-RES] Patched {rel_vp} (width={c_w}, height={c_h}, hidef={c_hd})"
+                  msg = f"[PATCH-RES] Hooked ApplyFc3VideoModeOverride() after FillXVideoMode in {rel_vp} ({c_fill} site(s))"
                   print(msg)
                   vid_audit.append(msg + "\n")
+              else:
+                  vid_audit.append(f"[WARN-RES] FillXVideoMode pattern not found in {rel_vp}\n")
 
           with open("build_logs/opt_audit.log", "a", encoding="utf-8") as f:
               f.write("".join(vid_audit))
@@ -1216,14 +1245,14 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/out/ios-arm64
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v1-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v2-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Restore cached A19 XeniOS Metal driver for Far Cry 3
         id: cache-xenith-metal
         uses: actions/cache/restore@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-fc3-v1-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v2-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         id: check-xenith-metal
@@ -1279,10 +1308,18 @@ jobs:
             git -C deps/XeniOS checkout 0761cac
           fi
 
+          FC3_APPLIED_PATCHES=""
           for patch in workspace/xenith/metal-driver/patches/*.patch; do
-            echo "Applying Metal patch $(basename "$patch")..."
-            git -C deps/XeniOS apply "$PWD/$patch" || echo "::warning::Patch $(basename "$patch") already applied or skipped"
+            bn=$(basename "$patch")
+            echo "Applying Metal patch $bn..."
+            if git -C deps/XeniOS apply "$PWD/$patch"; then
+              FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
+            else
+              echo "::warning::Patch $bn already applied or skipped"
+            fi
           done
+          echo "Pre-applied Metal patches: $FC3_APPLIED_PATCHES"
+          export FC3_APPLIED_PATCHES
 
           python3 - << 'PYEOF'
           import os, re
@@ -1561,7 +1598,7 @@ jobs:
           ui_shader_dir = "deps/XeniOS/src/xenia/ui/shaders"
           if os.path.isdir(ui_shader_dir):
               for fn in sorted(os.listdir(ui_shader_dir)):
-                  if "guest_output_bilinear" in fn and fn.endswith((".hlsl", ".slang")):
+                  if "guest_output_bilinear" in fn and fn.endswith((".hlsl", ".slang", ".xesli")):
                       sfp = os.path.join(ui_shader_dir, fn)
                       stxt = open(sfp, encoding="utf-8", errors="replace").read()
                       m_samp = re.search(
@@ -1702,6 +1739,7 @@ jobs:
                           shutil.copy2(built, dst)
           PYEOF
 
+          FC3_APPLIED_PATCHES="$FC3_APPLIED_PATCHES" \
           XENIOS_SOURCE="$PWD/deps/XeniOS" \
           XENIOS_BUILD="$PWD/deps/XeniOS/build-ios" \
           REXGLUE_SDK="$REXGLUE_SDK_ROOT" \
@@ -1728,7 +1766,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-fc3-v1-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v2-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Build standalone Far Cry 3 iOS app (A19 ULTRA-MAX, no Xenith launcher)
         run: |

@@ -411,12 +411,12 @@ jobs:
                   for fn in sorted(os.listdir(cand_root)):
                       if fn.endswith(".toml"):
                           fc3_log.append(f"  {os.path.join(cand_root, fn)}\n")
-          if os.path.isdir(nx_dir):
-              fc3_log.append("=== plv890/F-Cry3-NX inventory (top files) ===\n")
-              for dp, dn, fns in os.walk(nx_dir):
-                  dn[:] = [d for d in dn if d not in (".git", "thirdparty", "third_party")]
+          if os.path.isdir(os.path.join(nx_dir, "app")):
+              fc3_log.append("=== plv890/F-Cry3-NX app/ inventory ===\n")
+              for dp, dn, fns in os.walk(os.path.join(nx_dir, "app")):
+                  dn[:] = [d for d in dn if d not in (".git", "deko", "me")]
                   for fn in sorted(fns):
-                      if fn.endswith((".toml", ".json", ".cpp", ".h", ".txt")) or fn == "CMakeLists.txt":
+                      if fn.endswith((".toml", ".cpp", ".h")) or fn == "CMakeLists.txt":
                           fc3_log.append("  " + os.path.relpath(os.path.join(dp, fn), nx_dir) + "\n")
 
           # 2. Строим чистый ReXGlue 0.13.1 манифест для Far Cry 3:
@@ -860,100 +860,115 @@ jobs:
                               f.write(cur_m_txt)
                           res = run_codegen()
 
-          # 3d. Компактная диагностика причины 0x0000013C из F-Cry3-NX (docs/fc3-notes.md, app/CMakeLists.txt,
-          #     все REX_HOOK в app/src/ и финал fc3_debug_hooks.cpp + сгенерированная sub_8237E408)
-          docs_dir = os.path.join(nx_dir, "docs")
-          if os.path.isdir(docs_dir):
-              doc_rels = []
-              for dp, _, fns in os.walk(docs_dir):
-                  for dfn in sorted(fns):
-                      if dfn.endswith(".md"):
-                          doc_rels.append(os.path.relpath(os.path.join(dp, dfn), docs_dir))
-              fc3_log.append(f"\n=== F-Cry3-NX docs/ files ===\n  {doc_rels[:40]}\n")
-              for drel in doc_rels:
-                  if any(k in drel.lower() for k in ("0x13c", "fc3nx-state", "boot", "d3d-hooks")):
-                      dtxt = open(os.path.join(docs_dir, drel), encoding="utf-8", errors="replace").read()
-                      fc3_log.append(f"\n=== F-Cry3-NX docs/{drel} (first 4000 of {len(dtxt)} bytes) ===\n{dtxt[:4000]}\n")
-          for exact_rel, s_ln, e_ln in (
-              ("sdk/src/kernel/xboxkrnl/xboxkrnl_threading.cpp", 260, 355),
-              ("sdk/src/system/xfile.cpp", 100, 225),
-              ("sdk/src/kernel/xam/xam_net.cpp", 755, 815),
+          # 3d. Точечный аудит чёрного экрана (100% ответа за 1 прогон: F-Cry3-NX manifest/overrides/fibers/XHttp/AllocRange
+          #     + ReXGlue 0.13.1 shim/threading.cpp, fiber_posix.cpp, xboxkrnl_threading.cpp + хвост sub_8363CE50)
+          for full_rel, lim in (
+              ("app/fc3_manifest.toml", 8000),
+              ("app/src/fc3_app.h", 8000),
+              ("sdk/src/kernel/crt/threading.cpp", 14000),
           ):
-              ef = os.path.join(nx_dir, exact_rel)
-              if os.path.isfile(ef):
-                  elns = open(ef, encoding="utf-8", errors="replace").read().splitlines()
-                  seg = "\n".join(f"  L{idx+1}: {elns[idx]}" for idx in range(max(0, s_ln - 1), min(len(elns), e_ln)))
-                  fc3_log.append(f"\n=== F-Cry3-NX {exact_rel} L{s_ln}..L{e_ln} ===\n{seg}\n")
-
-          nx_cm = os.path.join(nx_dir, "app/CMakeLists.txt")
-          if os.path.isfile(nx_cm):
-              fc3_log.append(f"\n=== F-Cry3-NX app/CMakeLists.txt ===\n" + open(nx_cm, encoding="utf-8", errors="replace").read()[:6000] + "\n")
-
-          # Список всех REX_HOOK / REX_HOOK_RAW в F-Cry3-NX/app/src (кроме deko/ и me/)
-          nx_app_src = os.path.join(nx_dir, "app/src")
-          if os.path.isdir(nx_app_src):
-              fc3_log.append("\n=== F-Cry3-NX app/src REX_HOOK inventory (non-deko/non-me) ===\n")
-              for dp, dn, fns in os.walk(nx_app_src):
-                  dn[:] = [d for d in dn if d not in ("deko", "me")]
-                  for fn in sorted(fns):
-                      if not fn.endswith((".cpp", ".h")):
-                          continue
-                      fp = os.path.join(dp, fn)
-                      ftxt = open(fp, encoding="utf-8", errors="replace").read()
-                      hits = [ln.strip() for ln in ftxt.splitlines() if "REX_HOOK" in ln or "REX_EXPORT" in ln or "fc3_002" in ln.lower() or "0x13c" in ln.lower()]
-                      if hits:
-                          fc3_log.append(f"  [{os.path.relpath(fp, nx_dir)}] ({len(hits)} hits): " + " | ".join(hits[:12]) + "\n")
-
-          for extra_rel, lim in (
-              ("app/src/fc3_static_modules.cpp", 3500),
-              ("app/src/fc3_dlc.cpp", 3000),
-          ):
-              efp = os.path.join(nx_dir, extra_rel)
+              efp = os.path.join(nx_dir, full_rel)
               if os.path.isfile(efp):
                   etxt = open(efp, encoding="utf-8", errors="replace").read()
-                  fc3_log.append(f"\n=== F-Cry3-NX {extra_rel} ({len(etxt)} bytes) ===\n{etxt[:lim]}\n")
+                  fc3_log.append(f"\n=== F-Cry3-NX {full_rel} ({len(etxt)} bytes) ===\n{etxt[:lim]}\n")
 
-          # Скан ВСЕХ Far Cry 3 / boot-фиксов внутри F-Cry3-NX/sdk/src/{kernel,system,core} (чтобы забрать все правки ядра разом!)
-          sdk_hits = []
-          sdk_kw = ("fc3", "far cry", "0x13c", "0000013c", "a0000000", "8237e408", "83611cd0", "8363ce50", "switchtofiber", "setjmp", "prototype (fc3")
-          for sdk_sub in ("sdk/src/kernel", "sdk/src/system", "sdk/src/core"):
-              sdir = os.path.join(nx_dir, sdk_sub)
-              if not os.path.isdir(sdir):
+          # Все нестандартные строки (не пустые `= { }`) из F-Cry3-NX/app/overrides.toml
+          if os.path.isfile(nx_ovr):
+              ovr_lines = open(nx_ovr, encoding="utf-8", errors="replace").read().splitlines()
+              spec_ovr = [
+                  f"L{li+1}: {ln}" for li, ln in enumerate(ovr_lines)
+                  if ln.strip() and not ln.strip().startswith("#")
+                  and not re.match(r'^"0x[0-9A-Fa-f]{8}"\s*=\s*\{\s*\}(?:\s*#.*)?$', ln.strip())
+              ]
+              fc3_log.append(f"\n=== F-Cry3-NX app/overrides.toml NON-TRIVIAL entries ({len(spec_ovr)} lines) ===\n" + "\n".join(spec_ovr[:200]) + "\n")
+
+          # Поиск XHttp / Fiber / AllocRange / VdSwap / NetDll в F-Cry3-NX/sdk/src
+          for rel_f, kws in (
+              ("sdk/src/kernel/xam/xam_net.cpp", ("xhttp", "http", "wsastartup")),
+              ("sdk/src/codegen/sig_scanner.cpp", ("fiber", "setjmp", "longjmp", "rexcrt_")),
+              ("sdk/src/kernel/xboxkrnl/xboxkrnl_memory.cpp", ("allocrange", "0x1901", "min_addr_range")),
+              ("sdk/src/kernel/xboxkrnl/xboxkrnl_video.cpp", ("fc3", "vdswap", "waitforvblank", "vblank")),
+              ("sdk/src/kernel/xam/xam_user.cpp", ("fc3", "signin", "profile", "xamuser")),
+          ):
+              fp_k = os.path.join(nx_dir, rel_f)
+              if not os.path.isfile(fp_k):
                   continue
-              for dp, _, fns in os.walk(sdir):
-                  for fn in sorted(fns):
-                      if not fn.endswith((".cpp", ".h")):
-                          continue
-                      sfp = os.path.join(dp, fn)
-                      stxt = open(sfp, encoding="utf-8", errors="replace").read()
-                      slines = stxt.splitlines()
-                      rel_s = os.path.relpath(sfp, nx_dir)
-                      file_matches = []
-                      for li, ln in enumerate(slines):
-                          low = ln.lower()
-                          if any(k in low for k in sdk_kw):
-                              file_matches.append((li, ln))
-                      if file_matches:
-                          sdk_hits.append(f"--- {rel_s} ({len(file_matches)} hits) ---")
-                          shown_l = set()
-                          for li, _ in file_matches[:4]:
-                              for ki in range(max(0, li - 1), min(len(slines), li + 6)):
-                                  if ki not in shown_l:
-                                      shown_l.add(ki)
-                                      sdk_hits.append(f"  L{ki+1}: {slines[ki]}")
-                          if len(sdk_hits) > 320:
-                              break
-                  if len(sdk_hits) > 320:
-                      break
-          if sdk_hits:
-              fc3_log.append("\n=== F-Cry3-NX sdk/src FC3-specific patches & notes ===\n" + "\n".join(sdk_hits) + "\n")
+              lns_k = open(fp_k, encoding="utf-8", errors="replace").read().splitlines()
+              matched_k = []
+              shown_k = set()
+              for li, ln in enumerate(lns_k):
+                  low = ln.lower()
+                  if any(k in low for k in kws):
+                      for ki in range(max(0, li - 2), min(len(lns_k), li + 10)):
+                          if ki not in shown_k:
+                              shown_k.add(ki)
+                              matched_k.append(f"  L{ki+1}: {lns_k[ki]}")
+                      if len(matched_k) > 90:
+                          break
+              if matched_k:
+                  fc3_log.append(f"\n=== F-Cry3-NX {rel_f} (matches={kws}) ===\n" + "\n".join(matched_k) + "\n")
 
+          # Вся история крашей/зависаний из заголовков комментариев F-Cry3-NX/app/src/fc3_debug_hooks.cpp
           nx_dbg = os.path.join(nx_dir, "app/src/fc3_debug_hooks.cpp")
           if os.path.isfile(nx_dbg):
-              d_txt = open(nx_dbg, encoding="utf-8", errors="replace").read()
-              fc3_log.append(f"\n=== F-Cry3-NX app/src/fc3_debug_hooks.cpp TAIL (last 6000 of {len(d_txt)} bytes) ===\n{d_txt[-6000:]}\n")
+              d_lns = open(nx_dbg, encoding="utf-8", errors="replace").read().splitlines()
+              dbg_summary = [
+                  f"L{li+1}: {ln}" for li, ln in enumerate(d_lns)
+                  if ln.strip().startswith("//") and any(k in ln.lower() for k in ("crash", "boot", "hang", "deadlock", "fiber", "xhttp", "dirty", "prototype", "blocker", "hack", "fix"))
+                  or "REX_HOOK" in ln
+              ]
+              fc3_log.append(f"\n=== F-Cry3-NX fc3_debug_hooks.cpp SUMMARY ({len(dbg_summary)} lines) ===\n" + "\n".join(dbg_summary[:180]) + "\n")
 
-          for probe_addr in ("8237E408", "8362B1C0", "83611CD0", "8237D390"):
+          # Быстрый sparse-осмотр ReXGlue 0.13.1 (shim/threading.cpp, fiber_posix.cpp, xboxkrnl_threading.cpp, xam_net.cpp XHttp)
+          rex_probe = "workspace/rexglue-0131-probe"
+          if not os.path.isdir(rex_probe):
+              subprocess.run(
+                  ["git", "clone", "--branch", "v0.13.1", "--depth", "1", "--filter=blob:none", "--sparse",
+                   "https://github.com/rexglue/rexglue-sdk.git", rex_probe],
+                  capture_output=True, text=True
+              )
+              if os.path.isdir(rex_probe):
+                  subprocess.run(
+                      ["git", "-C", rex_probe, "sparse-checkout", "set",
+                       "src/kernel/shim/threading.cpp",
+                       "src/base/fiber_posix.cpp",
+                       "src/kernel/xboxkrnl/xboxkrnl_threading.cpp",
+                       "src/xam/xam_net.cpp",
+                       "src/kernel/xam/xam_forwards.cpp"],
+                      capture_output=True, text=True
+                  )
+          for rp_rel, r_lim in (
+              ("src/kernel/shim/threading.cpp", 10000),
+              ("src/base/fiber_posix.cpp", 6000),
+          ):
+              rpf = os.path.join(rex_probe, rp_rel)
+              if os.path.isfile(rpf):
+                  rtxt = open(rpf, encoding="utf-8", errors="replace").read()
+                  fc3_log.append(f"\n=== ReXGlue 0.13.1 {rp_rel} ({len(rtxt)} bytes) ===\n{rtxt[:r_lim]}\n")
+          for rp_rel, r_kws in (
+              ("src/kernel/xboxkrnl/xboxkrnl_threading.cpp", ("KeSetCurrentStackPointers", "UpdateGuestStackPointers")),
+              ("src/xam/xam_net.cpp", ("XHttp", "NetDll_XHttp")),
+              ("src/kernel/xam/xam_forwards.cpp", ("XHttp",)),
+          ):
+              rpf = os.path.join(rex_probe, rp_rel)
+              if not os.path.isfile(rpf):
+                  continue
+              rlns = open(rpf, encoding="utf-8", errors="replace").read().splitlines()
+              rhits = []
+              rseen = set()
+              for li, ln in enumerate(rlns):
+                  if any(k in ln for k in r_kws):
+                      for ki in range(max(0, li - 2), min(len(rlns), li + 20)):
+                          if ki not in rseen:
+                              rseen.add(ki)
+                              rhits.append(f"  L{ki+1}: {rlns[ki]}")
+                      if len(rhits) > 80:
+                          break
+              if rhits:
+                  fc3_log.append(f"\n=== ReXGlue 0.13.1 {rp_rel} ({r_kws}) ===\n" + "\n".join(rhits) + "\n")
+
+          # Дамп всех сгенерированных fiber-функций FC3 (`sub_8362B6A8`, `sub_8362B2B0`..`sub_8362B310`, и ХВОСТ `sub_8363CE50`!)
+          for probe_addr in ("8362B6A8", "8362B2C0", "8362B2D0", "8362B2E0", "8362B2F0", "8362B300"):
               p_re = re.compile(rf'(?m)^[ \t]*(?:(?:DEFINE_REX_FUNC|PPC_FUNC_IMPL|REX_FUNC|REX_PPC_FUNC)\s*\(\s*(?:__imp__)?|(?:extern\s+"C"\s+)?void\s+)sub_{probe_addr}\b', re.I)
               for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
                   ctxt = open(cf, encoding="utf-8", errors="ignore").read()
@@ -1172,7 +1187,7 @@ jobs:
 
               for ch in chunks:
                   if need_ce50 and "DEFINE_REX_FUNC(sub_8363CE50)" in ch and "sub_8363CE50" not in fc3_boot_patched:
-                      fc3_log.append(f"\n=== FULL FC3 generated sub_8363CE50 ({os.path.basename(cf)}, {len(ch)} bytes) ===\n{ch[:8000]}\n")
+                      fc3_log.append(f"\n=== FC3 generated sub_8363CE50 TAIL ({os.path.basename(cf)}, last 5000 of {len(ch)} bytes) ===\n{ch[-5000:]}\n")
                       orig_ch = ch.replace("DEFINE_REX_FUNC(sub_8363CE50)", "static void _fc3_orig_sub_8363CE50(PPCContext& ctx, uint8_t* base)", 1)
                       orig_ch = re.sub(r'\bREX_MUSTTAIL\s+return\s+([^;]+);', r'{ \1; return; }', orig_ch)
                       # Динамически сохраняем все неволатильные регистры, которые реально существуют в PPCContext и трогаются функцией

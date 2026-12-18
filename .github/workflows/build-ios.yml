@@ -1180,20 +1180,21 @@ jobs:
           #     2) sub_82385378: защита от битой ссылки [bkt+4] в [0x01000000..0x40000000) (блокер A1 / 0x04020000)
           #     3) sub_8241B790: точная защита таблиц групп/записей от 0x5555AAAA и 0xA3A3A3A3 (~15s crash из F-Cry3-NX)
           #     4) sub_83657888: D3D_GpuWaitStep yield/100us sleep после 64 спинов (экономия 1 P-ядра A19)
-          has_sub_ce40 = ("8363CE40" in defined_funcs)
-          fc3_log.append(f"[FIBER-THUNK] sub_8363CE40 defined in codegen: {has_sub_ce40}\n")
-          ce40_fwd_decl = "extern void sub_8363CE40(PPCContext& ctx, uint8_t* base);" if has_sub_ce40 else ""
+          fc3_log.append("[FIBER-THUNK] Direct lpParameter=[fiber+0] + start_fn=r31 (matches CreateFiber sub_8362B1C0)\n")
+          ce40_fwd_decl = ""
           ce40_call_code = (
-              "  sub_8363CE40(*self->ctx, self->base);"
-              if has_sub_ce40
-              else (
-                  "  PPCContext& ctx = *self->ctx;\n"
-                  "  uint8_t* base = self->base;\n"
-                  "  ctx.r3.u64 = ctx.r30.u64;\n"
-                  "  ctx.ctr.u64 = ctx.r31.u64;\n"
-                  "  ctx.lr = 0x8363CE4Cu;\n"
-                  "  REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);"
-              )
+              "  PPCContext& ctx = *self->ctx;\n"
+              "  uint8_t* base = self->base;\n"
+              "  const u32 fa = self->guest_addr;\n"
+              "  const u32 start_addr = ctx.r31.u32 ? ctx.r31.u32 : static_cast<u32>(ctx.r31.u64 >> 32);\n"
+              "  const u32 param = fa ? REX_LOAD_U32(fa + 0) : 0u;\n"
+              "  ctx.r3.u64 = param ? param : ctx.r30.u32;\n"
+              "  if (fa >= 0x40000000u) REX_STORE_U32(fa + 28, 0u);\n"
+              "  if (start_addr != 0u) {\n"
+              "    ctx.ctr.u64 = start_addr;\n"
+              "    ctx.lr = 0x8363CE4Cu;\n"
+              "    REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);\n"
+              "  }"
           )
 
           fc3_boot_patched = set()
@@ -1240,6 +1241,7 @@ jobs:
                           Fc3Arm64Ctx host_ctx{{}};
                           PPCContext* ctx{{nullptr}};
                           uint8_t* base{{nullptr}};
+                          uint32_t guest_addr{{0}};
                           std::atomic<bool> running{{false}};
                           Fc3GuestFiber* handoff_from{{nullptr}};
                           void* stack_mem{{nullptr}};
@@ -1258,6 +1260,7 @@ jobs:
                           if (!f) {{
                             f = new Fc3GuestFiber();
                             f->ctx = c;
+                            f->guest_addr = guest;
                           }}
                           return f;
                         }}
@@ -1320,7 +1323,6 @@ jobs:
                           const u32 kthread = pcr_addr ? REX_LOAD_U32(pcr_addr + 256) : 0u;
                           const u32 out = kthread ? REX_LOAD_U32(kthread + 356) : 0u;
                           if (!in || !out || in == out) {{
-                            _fc3_orig_sub_8363CE50(ctx, base);
                             return;
                           }}
 
@@ -1376,6 +1378,7 @@ jobs:
                             }} else {{
                               *target->ctx = ctx;
                             }}
+                            target->guest_addr = in;
                             target->base = base;
                             target->host_ctx = Fc3Arm64Ctx{{}};
                             target->host_ctx.x19 = reinterpret_cast<uint64_t>(&Fc3FiberStart);
@@ -1412,8 +1415,8 @@ jobs:
                       need_fiber_headers = True
                       fc3_boot_patched.add("sub_8363CE50")
                       audit.append(
-                          f"[FC3-BOOTFIX] Replaced sub_8363CE50 in {os.path.basename(cf)} with F-Cry3-NX ARM64 SwitchToFiber v4 "
-                          f"(_fc3_orig_sub_8363CE50 + real KeSetCurrentStackPointers + 4MB mmap stack + sub_8363CE40={has_sub_ce40})"
+                          f"[FC3-BOOTFIX] Replaced sub_8363CE50 in {os.path.basename(cf)} with F-Cry3-NX ARM64 SwitchToFiber v4.1 "
+                          f"(_fc3_orig_sub_8363CE50 + real KeSetCurrentStackPointers + 4MB mmap stack + lpParameter=[fiber+0])"
                       )
                       continue
 

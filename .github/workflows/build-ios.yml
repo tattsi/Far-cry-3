@@ -643,6 +643,192 @@ jobs:
           if resolved_entries:
               audit.append(f"[RESOLVER] Auto-resolved ALL missing FC3 functions via [{active_table_hdr}]: {[hex(k) for k in sorted(resolved_entries)]}")
 
+          # 3b. Автодетект setjmp_address и longjmp_address в default.xex (Media ID 003B8D49) по сигнатуре CRT
+          #     Учитываем И PPC-комментарии ReXGlue 0.13.1 (`// stfd`, `// std`, `// lfd`, `// ld`), И C++ вызовы памяти,
+          #     плюс проверяем наличие 20-байтного стаба перед setjmp (как 0x83615650 -> 0x83615664 в Far Cry 3!).
+          def detect_crt_setjmp_longjmp():
+              pat_fn_hdr = re.compile(r'(?m)^[ \t]*(?:[A-Z0-9_]*FUNC[A-Z0-9_]*\s*\(\s*(?:__imp__)?|(?:extern\s+"C"\s+)?void\s+)(sub_([0-9A-Fa-f]{8}))\b')
+              pat_ppc_st = re.compile(r'//\s*(?:stfd|std|stvx|stw)\b')
+              pat_ppc_ld = re.compile(r'//\s*(?:lfd|ld|lvx|lwz)\b')
+              pat_reg_assign = re.compile(r'\bctx\.(?:r1[3-9]|r2[0-9]|r3[01]|f1[4-9]|f2[0-9]|f3[01])\.(?:u64|s64|f64)\s*=')
+              setjmp_cands = []
+              longjmp_cands = []
+              all_funcs_map = {}  # addr -> (fname, body)
+              for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
+                  ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                  matches = list(pat_fn_hdr.finditer(ctxt))
+                  for idx_m, mm in enumerate(matches):
+                      addr_i = int(mm.group(2), 16)
+                      b_start = mm.start()
+                      b_end = matches[idx_m + 1].start() if idx_m + 1 < len(matches) else len(ctxt)
+                      body = ctxt[b_start:b_end]
+                      if 0x83600000 <= addr_i <= 0x83640000:
+                          all_funcs_map[addr_i] = (os.path.basename(cf), body)
+                      has_f = ("f14" in body and "f20" in body and "f31" in body)
+                      has_r = ("r14" in body and "r20" in body and "r31" in body)
+                      if not (has_f and has_r):
+                          continue
+                      st_cnt = (
+                          body.count("PPC_STORE_U64") + body.count("STORE_U64")
+                          + body.count("store_and_swap") + len(pat_ppc_st.findall(body))
+                      )
+                      ld_cnt = (
+                          body.count("PPC_LOAD_U64") + body.count("LOAD_U64")
+                          + body.count("load_and_swap") + len(pat_ppc_ld.findall(body))
+                      )
+                      assign_cnt = len(pat_reg_assign.findall(body))
+                      has_vmx = ("stvx" in body or "lvx" in body or "STORE_U128" in body or "LOAD_U128" in body or "ctx.v14" in body)
+                      if (st_cnt >= 16 and st_cnt > ld_cnt * 2) or (st_cnt >= 16 and assign_cnt <= 4):
+                          setjmp_cands.append((addr_i, st_cnt, ld_cnt, assign_cnt, has_vmx, os.path.basename(cf)))
+                      elif (ld_cnt >= 16 and ld_cnt > st_cnt * 2) or (assign_cnt >= 18):
+                          longjmp_cands.append((addr_i, st_cnt, ld_cnt, assign_cnt, has_vmx, os.path.basename(cf)))
+              # Приоритет: ближайшая пара (setjmp < longjmp в пределах 0x8000 байт), особенно рядом с 0x83615xxx
+              best_pair = None
+              best_score = (1 << 30, 1 << 30)
+              for sa, st_s, _, _, vmx_s, _ in setjmp_cands:
+                  for la, _, ld_l, _, vmx_l, _ in longjmp_cands:
+                      if 0 < (la - sa) <= 0x8000:
+                          near_ref = abs(sa - 0x83615650)
+                          vmx_pen = 0 if (vmx_s and vmx_l) else 1
+                          score = (vmx_pen, near_ref + (la - sa))
+                          if score < best_score:
+                              best_score = score
+                              best_pair = (sa, la)
+              if not best_pair and setjmp_cands and longjmp_cands:
+                  best_pair = (setjmp_cands[0][0], longjmp_cands[0][0])
+              # Проверяем: если прямо перед setjmp-saver (в пределах 0x10..0x24 байт) есть стаб (bnectr / mtctr / вызов saver),
+              # регистрируем начало стаба (именно его вызывают все 9 call sites в Far Cry 3!)
+              stub_note = ""
+              if best_pair:
+                  sa, la = best_pair
+                  for prev_a in sorted(all_funcs_map.keys(), reverse=True):
+                      if 0x0C <= (sa - prev_a) <= 0x24:
+                          p_body = all_funcs_map[prev_a][1]
+                          p_lines_cnt = sum(1 for _l in p_body.splitlines() if _l.strip())
+                          calls_saver = (f"sub_{sa:08X}" in p_body or f"sub_{sa:08x}" in p_body or f"loc_{sa:08X}" in p_body or f"loc_{sa:08x}" in p_body)
+                          is_crt_stub = ("bnectr" in p_body and "mtctr" in p_body and p_lines_cnt <= 30)
+                          if p_lines_cnt <= 35 and (calls_saver or is_crt_stub):
+                              stub_note = f"promoted setjmp saver 0x{sa:08X} -> stub 0x{prev_a:08X}"
+                              best_pair = (prev_a, la)
+                              break
+              return best_pair, setjmp_cands, longjmp_cands, stub_note, all_funcs_map
+
+          cur_m_txt = open(manifest_dst, encoding="utf-8").read()
+          crt_funcs_near = {}
+          if "setjmp_address" not in cur_m_txt and "longjmp_address" not in cur_m_txt:
+              sj_pair, sj_cands, lj_cands, stub_note, crt_funcs_near = detect_crt_setjmp_longjmp()
+              fc3_log.append(f"[CRT-SCAN] setjmp candidates: {[(hex(a), st, ld, asg, vmx, f) for a, st, ld, asg, vmx, f in sj_cands[:6]]}\n")
+              fc3_log.append(f"[CRT-SCAN] longjmp candidates: {[(hex(a), st, ld, asg, vmx, f) for a, st, ld, asg, vmx, f in lj_cands[:6]]}\n")
+              if stub_note:
+                  fc3_log.append(f"[CRT-SCAN] {stub_note}\n")
+              if sj_pair:
+                  sa, la = sj_pair
+                  m_ep = re.search(r'(?m)^\[entrypoint\]\s*$', cur_m_txt)
+                  if m_ep:
+                      patched_sj_toml = (
+                          cur_m_txt[:m_ep.end()]
+                          + f"\nsetjmp_address = 0x{sa:08X}\nlongjmp_address = 0x{la:08X}"
+                          + cur_m_txt[m_ep.end():]
+                      )
+                      with open(manifest_dst, "w", encoding="utf-8") as f:
+                          f.write(patched_sj_toml)
+                      sj_res = run_codegen()
+                      sj_unres = parse_unresolved(sj_res.stderr) if sj_res.returncode == 0 else [1]
+                      if sj_res.returncode == 0 and not sj_unres:
+                          res = sj_res
+                          cur_m_txt = patched_sj_toml
+                          audit.append(f"[CRT-PATCH] Auto-configured setjmp=0x{sa:08X}, longjmp=0x{la:08X} in [entrypoint]")
+                          fc3_log.append(f"[CRT-PATCH] Re-ran codegen cleanly with setjmp=0x{sa:08X}, longjmp=0x{la:08X}\n")
+                      else:
+                          fc3_log.append(f"[CRT-WARN] setjmp/longjmp codegen rejected (rc={sj_res.returncode}, unres={sj_unres}) -> reverting\n")
+                          with open(manifest_dst, "w", encoding="utf-8") as f:
+                              f.write(cur_m_txt)
+                          res = run_codegen()
+              else:
+                  fc3_log.append("[CRT-SCAN] No setjmp/longjmp pair matched f14..f31+r14..r31 signature\n")
+                  # Дампим имена функций в окне 0x83615400..0x83615E00 для мгновенной ручной проверки
+                  near_sj = [f"0x{a:08X}@{crt_funcs_near[a][0]}" for a in sorted(crt_funcs_near) if 0x83615400 <= a <= 0x83615E00]
+                  fc3_log.append(f"[CRT-SCAN] Functions in 0x83615400..0x83615E00: {near_sj[:20]}\n")
+
+          # 3c. Реальный фикс разрывов функций (напр. sub_83493B70 -> loc_83494058 в fc3_recomp.331.cpp):
+          #     Регистрируем пропущенный адрес в [entrypoint.functions] и принимаем патч ТОЛЬКО если он реально
+          #     не создал новых битых goto (иначе безопасно откатываем на проверенный санитайзер).
+          def find_undeclared_goto_addrs():
+              lbl_p = re.compile(r'(?m)^[ \t]*(loc_[0-9A-Fa-f]+)\s*:')
+              gt_p = re.compile(r'\bgoto\s+(loc_([0-9A-Fa-f]{8}))\s*;')
+              fn_p = re.compile(r'(?m)^[ \t]*(?:[A-Z0-9_]*FUNC[A-Z0-9_]*\s*\(|(?:extern\s+"C"\s+)?void\s+sub_[0-9A-Fa-f]{8}\s*\()')
+              found_addrs = set()
+              for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
+                  ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                  if "goto loc_" not in ctxt:
+                      continue
+                  ms = list(fn_p.finditer(ctxt))
+                  for i_m, mm in enumerate(ms):
+                      body = ctxt[mm.start():(ms[i_m + 1].start() if i_m + 1 < len(ms) else len(ctxt))]
+                      if "goto loc_" not in body:
+                          continue
+                      decl = set(lbl_p.findall(body))
+                      for mg in gt_p.finditer(body):
+                          if mg.group(1) not in decl:
+                              found_addrs.add(int(mg.group(2), 16))
+              return sorted(found_addrs)
+
+          gap_addrs = find_undeclared_goto_addrs()
+          if gap_addrs:
+              fc3_log.append(f"[GAP-FIX] Detected undeclared cross-fn goto target(s): {[hex(a) for a in gap_addrs]}\n")
+              gap_table = active_table_hdr or "entrypoint.functions"
+              gap_entries = {a: "{}" for a in gap_addrs if f"0x{a:08X}" not in cur_m_txt and f"0x{a:08x}" not in cur_m_txt}
+              if gap_entries:
+                  cand_gap_toml = append_manifest_functions(cur_m_txt, gap_table, gap_entries)
+                  with open(manifest_dst, "w", encoding="utf-8") as f:
+                      f.write(cand_gap_toml)
+                  gap_res = run_codegen()
+                  gap_unres = parse_unresolved(gap_res.stderr) if gap_res.returncode == 0 else [1]
+                  after_gaps = find_undeclared_goto_addrs() if (gap_res.returncode == 0 and not gap_unres) else None
+                  new_bad_gaps = (set(after_gaps) - set(gap_addrs)) if after_gaps is not None else {1}
+                  if gap_res.returncode == 0 and not gap_unres and not new_bad_gaps:
+                      res = gap_res
+                      cur_m_txt = cand_gap_toml
+                      audit.append(f"[GAP-FIX] Registered {len(gap_entries)} gap target(s) in [{gap_table}]: {[hex(a) for a in sorted(gap_entries)]}")
+                      fc3_log.append(f"[GAP-FIX] ReXGlue accepted gap target(s) cleanly (after_gaps={[hex(a) for a in after_gaps]})\n")
+                  else:
+                      fc3_log.append(f"[GAP-WARN] Reverted gap target(s) (rc={gap_res.returncode}, unres={gap_unres}, new_bad_gaps={new_bad_gaps})\n")
+                      with open(manifest_dst, "w", encoding="utf-8") as f:
+                          f.write(cur_m_txt)
+                      res = run_codegen()
+
+          # 3d. Полный аудит F-Cry3-NX (perf_overrides.toml логируем БЕЗ слепого включения до первого стабильного старта в меню,
+          #     чтобы флаги вроде skip_lr не внесли лишние краши на этапе диагностики Dunia!)
+          for nx_rel, lim in (
+              ("app/perf_overrides.toml", 4000),
+              ("app/overrides.toml", 8000),
+              ("app/src/fc3_app.h", 4500),
+              ("app/src/main.cpp", 4500),
+              ("app/src/fc3_debug_hooks.cpp", 4000),
+              ("app/src/cpu/fc3_guest_lock_spin.cpp", 4000),
+              ("app/src/cpu/fc3_enhancements.cpp", 4500),
+              ("app/src/cpu/fc3_gpu_wait.cpp", 3500),
+              ("app/src/fc3_language.cpp", 3500),
+              ("app/fc3_switch_defaults.toml", 2500),
+          ):
+              nfp = os.path.join(nx_dir, nx_rel)
+              if os.path.isfile(nfp):
+                  ntxt = open(nfp, encoding="utf-8", errors="replace").read()
+                  fc3_log.append(f"\n=== F-Cry3-NX {nx_rel} ({len(ntxt)} bytes, first {lim} chars) ===\n{ntxt[:lim]}\n")
+
+          for probe_addr in ("8237E168", "8237E410", "8362B300", "8363CE44", "8363CE50", "83494058"):
+              p_re = re.compile(rf'(?m)^[ \t]*(?:[A-Z0-9_]*FUNC[A-Z0-9_]*\s*\(\s*(?:__imp__)?|(?:extern\s+"C"\s+)?void\s+)sub_{probe_addr}\b', re.I)
+              for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
+                  ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                  mp = p_re.search(ctxt)
+                  if mp:
+                      snippet = ctxt[mp.start():mp.start() + 3000]
+                      fc3_log.append(f"\n=== FC3 generated sub_{probe_addr} ({os.path.basename(cf)}) ===\n{snippet}\n")
+                      break
+
+          with open("build_logs/codegen.log", "w", encoding="utf-8") as f:
+              f.write(f"Return code: {res.returncode}\n=== STDOUT ===\n{res.stdout}\n=== STDERR ===\n{res.stderr}\n")
+
           # 4. Автодетект сгенерированных файлов в local/generated/default/ (*_init.h, *_pch.h, внешние хуки)
           gen_files = sorted(os.listdir(gen_dir))
           init_hdr = next((f for f in gen_files if f.endswith("_init.h")), None)
@@ -2099,8 +2285,8 @@ jobs:
             -DCMAKE_OSX_ARCHITECTURES=arm64 \
             -DCMAKE_OSX_DEPLOYMENT_TARGET=18.0 \
             -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_CXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math -ffp-contract=fast -fomit-frame-pointer" \
-            -DCMAKE_OBJCXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math -ffp-contract=fast -fomit-frame-pointer" \
+            -DCMAKE_CXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math -ffp-contract=fast -fno-omit-frame-pointer" \
+            -DCMAKE_OBJCXX_FLAGS="$A19_CPU_FLAG -fno-math-errno -fno-trapping-math -ffp-contract=fast -fno-omit-frame-pointer" \
             -DREXGLUE_RECOMP_OPTIMIZATION="${{ github.event.inputs.recomp_opt }}" \
             -DREXGLUE_SDK="$REXGLUE_SDK_ROOT" \
             -DREXGLUE_IOS_SOURCE="$FC3_DIR/local/rexglue-source" \

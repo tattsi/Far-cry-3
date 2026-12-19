@@ -1262,54 +1262,31 @@ jobs:
                       }, mf)
                   audit.append(f"[CODEGEN-CACHE] Staged {cpp_count} sanitized files into generated_raw for instant future builds")
 
-          # 4c. FULL-STACK Far Cry 3 Boot, Fiber & Root-Cause Diagnostics (v8: +bounded wait-for-owner experiment in sub_8235E6B8 loop, +vtable/anomaly traces, +Resume traces, +call-site windows):
-          #     - REMOVED symptom null-guards on sub_82357198 / sub_823700D8 / sub_82372768 (prevented livelock masking!)
-          #     - Deep inspection into fc3_audit.log: sub_83249AA0, sub_83D255C8, sub_83327300, sub_83327150,
-          #       sub_83304180 + ALL auto-detected callers of sub_83304180 & sub_83249AA0!
-          #     - Lightweight runtime traces into Documents/logs/fc3_faults.log (zero runtime/lc-v7 rebuild!):
-          #       * sub_8235E6B8 entry (r3, [r3+4], r13 + tracks 0 -> non-zero transitions!)
-          #       * __imp__ExCreateThread call sites (lr, r4=stack, r6=xapi, r7=start, r8=start_ctx, r9=flags)
-          #       * SwitchToFiber v6 fresh starts (in, out, start_addr, param, [in+0], r30, r31, r1, r13)
-          #       * sub_83304180 & sub_83249AA0 entries (lr, r3, [r3+16], [r3+20])
+          # 4c. FULL-STACK Far Cry 3 Boot, Fiber & Physical-Heap Corruption Hunter (v9):
+          #     Proven by v8 traces: ExCreateThread/Resume/Fibers/sub_8235E6B8 are 100% healthy!
+          #     Root corruption: live object o16=0xF9029900 (valid vt16=0x821061D4 for 3,798 calls) is
+          #     silently overwritten in-place with 0xB5B60000 at t~12.3s, triggering the entire crash cascade!
+          #     v9 catches the EXACT writer in 1 run (zero runtime/lc-v7 rebuild!):
+          #       1) Instruments __imp__MmAllocatePhysicalMemoryEx / MmAllocatePhysicalMemory / MmFreePhysicalMemory
+          #          (logs all calls + flags OUTSIDE-RANGE & OVERLAPS-O16 on physical 0x1FFFFFFF alias!)
+          #       2) Instruments __imp__NtReadFile (logs ONLY calls whose virtual OR physical buffer overlaps o16!)
+          #       3) In sub_83304180: saves o16/vt16 to global watch, dumps BEFORE [o16-16..+48] & AFTER [o16-32..+96] + [vt16+0..+28]
+          #       4) Checks [o16] watch inside sub_83249AA0 to pinpoint exact timing relative to MAT material loading
           inspect_names = [
               "sub_8363CE40", "sub_8363CE44", "sub_8362B1C0",
-              "sub_83249AA0", "sub_83D255C8", "sub_83327300", "sub_83327150",
-              "sub_83304180", "sub_8235E6B8", "sub_82357198",
-              "sub_823700D8", "sub_82372768",
-              "sub_82545EA0", "sub_82A10F18", "sub_82A0B9E0", "sub_831B5428",
+              "sub_83304180", "sub_8330BF58", "sub_83304BF8",
           ]
           inspected_bodies = {}
-          caller_targets = ("sub_83304180(", "sub_83249AA0(", "sub_83D255C8(")
-          auto_callers = {}  # caller_name -> (bn, body, callee)
-
           for cf in recomp_cpps:
               ctxt = open(cf, encoding="utf-8", errors="ignore").read()
               present = [nm for nm in inspect_names if f"DEFINE_REX_FUNC({nm})" in ctxt and nm not in inspected_bodies]
-              has_callee = any(ct in ctxt for ct in caller_targets)
-              if not present and not has_callee:
+              if not present:
                   continue
               bn = os.path.basename(cf)
               for ch in split_top_level_chunks(ctxt):
                   for nm in present:
                       if f"DEFINE_REX_FUNC({nm})" in ch and nm not in inspected_bodies:
                           inspected_bodies[nm] = (bn, ch)
-                  if has_callee:
-                      for ct in caller_targets:
-                          if ct in ch:
-                              m_cn = re.search(r'DEFINE_REX_FUNC\((sub_[0-9A-Fa-f]{8})\)', ch)
-                              if m_cn:
-                                  cn = m_cn.group(1)
-                                  if cn not in inspected_bodies and cn not in auto_callers and len(auto_callers) < 12:
-                                      auto_callers[cn] = (bn, ch, ct[:-1])
-
-          for nm in inspect_names:
-              if nm in inspected_bodies:
-                  fn_bn, fn_body = inspected_bodies[nm]
-                  fc3_log.append(f"\n=== [FC3-INSPECT] {nm} ({fn_bn}, {len(fn_body)} bytes) ===\n{fn_body[:3200]}\n")
-          for cn, (fn_bn, fn_body, callee_nm) in sorted(auto_callers.items()):
-              _cpos = fn_body.find(callee_nm + "(")
-              _win = fn_body[max(0, _cpos - 1600):_cpos + 600] if _cpos >= 0 else ""
-              fc3_log.append(f"\n=== [FC3-CALLER of {callee_nm}] {cn} ({fn_bn}, {len(fn_body)} bytes) ===\n{fn_body[:900]}\n/* ---- window around the call site ---- */\n{_win}\n")
 
           # Определяем точный способ старта свежего фибера по реальному сгенерированному коду!
           b1c0_body = inspected_bodies.get("sub_8362B1C0", ("", ""))[1]
@@ -1318,37 +1295,15 @@ jobs:
           ce44_body = inspected_bodies.get("sub_8363CE44", ("", ""))[1]
           ce44_has_bctrl = ("REX_CALL_INDIRECT_FUNC" in ce44_body)
 
-          fiber_start_log_snip = (
-              "  {\n"
-              "    static std::atomic<uint32_t> _fc3_fs_n{0};\n"
-              "    const uint32_t _n = _fc3_fs_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-              "    if (_n <= 24u) {\n"
-              "      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
-              "        if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
-              "          const u32 _fa0 = (fa >= 0x40000000u && fa < 0xFFF00000u) ? REX_LOAD_U32(fa + 0) : 0xBAD00000u;\n"
-              "          std::fprintf(_f, \"[FC3-TRACE FIBER-START #%u] fa=0x%08X r3=0x%08X [fa+0]=0x%08X r30=0x%08X r31=0x%08X r1=0x%08X r13=0x%08X\\n\",\n"
-              "                       static_cast<unsigned>(_n), static_cast<unsigned>(fa),\n"
-              "                       static_cast<unsigned>(ctx.r3.u32), static_cast<unsigned>(_fa0),\n"
-              "                       static_cast<unsigned>(ctx.r30.u32), static_cast<unsigned>(ctx.r31.u32),\n"
-              "                       static_cast<unsigned>(ctx.r1.u32), static_cast<unsigned>(ctx.r13.u32));\n"
-              "          std::fclose(_f);\n"
-              "        }\n"
-              "      }\n"
-              "    }\n"
-              "  }\n"
-          )
-
           if ce40_exists:
               ce40_fwd_decl = "extern void sub_8363CE40(PPCContext& ctx, uint8_t* base);"
               ce40_call_code = (
                   "  PPCContext& ctx = *self->ctx;\n"
                   "  uint8_t* base = self->base;\n"
                   "  const u32 fa = self->guest_addr;\n"
-                  + fiber_start_log_snip +
                   "  if (fa >= 0x40000000u) REX_STORE_U32(fa + 28, 0u);\n"
                   "  sub_8363CE40(ctx, base);"
               )
-              fc3_log.append("[FIBER-THUNK] Using real generated sub_8363CE40(ctx, base)!\n")
           elif ce44_has_bctrl:
               ce40_fwd_decl = "extern void sub_8363CE44(PPCContext& ctx, uint8_t* base);"
               param_expr = "(ctx.r30.u32 ? ctx.r30.u32 : (fa ? REX_LOAD_U32(fa + 0) : 0u))" if b1c0_sets_r30 else "(fa ? REX_LOAD_U32(fa + 0) : 0u)"
@@ -1359,11 +1314,9 @@ jobs:
                   "  const u32 start_addr = ctx.r31.u32 ? ctx.r31.u32 : static_cast<u32>(ctx.r31.u64 >> 32);\n"
                   f"  ctx.r3.u64 = {param_expr};\n"
                   "  ctx.ctr.u64 = start_addr;\n"
-                  + fiber_start_log_snip +
                   "  if (fa >= 0x40000000u) REX_STORE_U32(fa + 28, 0u);\n"
                   "  sub_8363CE44(ctx, base);"
               )
-              fc3_log.append(f"[FIBER-THUNK] Using real generated sub_8363CE44(ctx, base) (has_bctrl=True, b1c0_sets_r30={b1c0_sets_r30})\n")
           else:
               ce40_fwd_decl = ""
               param_expr = "(ctx.r30.u32 ? ctx.r30.u32 : (fa ? REX_LOAD_U32(fa + 0) : 0u))" if b1c0_sets_r30 else "(fa ? REX_LOAD_U32(fa + 0) : 0u)"
@@ -1373,7 +1326,6 @@ jobs:
                   "  const u32 fa = self->guest_addr;\n"
                   "  const u32 start_addr = ctx.r31.u32 ? ctx.r31.u32 : static_cast<u32>(ctx.r31.u64 >> 32);\n"
                   f"  ctx.r3.u64 = {param_expr};\n"
-                  + fiber_start_log_snip +
                   "  if (fa >= 0x40000000u) REX_STORE_U32(fa + 28, 0u);\n"
                   "  if (start_addr != 0u) {\n"
                   "    ctx.ctr.u64 = start_addr;\n"
@@ -1381,37 +1333,49 @@ jobs:
                   "    REX_CALL_INDIRECT_FUNC(ctx.ctr.u32);\n"
                   "  }"
               )
-              fc3_log.append(f"[FIBER-THUNK] Direct start_addr=r31 + exact lpParameter (b1c0_sets_r30={b1c0_sets_r30}, ce44_has_bctrl=False)\n")
 
           fc3_boot_patched = set()
-          excreate_sites = 0
-          resume_sites = 0
-          pat_excreate = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__ExCreateThread\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
-          pat_resume = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__(NtResumeThread|KeResumeThread)\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
+          mm_alloc_ex_sites = 0
+          mm_alloc_sites = 0
+          mm_free_sites = 0
+          nt_read_sites = 0
+          mm_raw_hits = []
+
+          pat_mm_ex = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmAllocatePhysicalMemoryEx\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
+          pat_mm_al = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmAllocatePhysicalMemory\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
+          pat_mm_fr = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmFreePhysicalMemory\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
+          pat_nt_rd = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__NtReadFile\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
 
           for cf in recomp_cpps:
               ctxt = open(cf, encoding="utf-8", errors="replace").read()
+              if "MmAllocatePhysicalMemory" in ctxt or "MmFreePhysicalMemory" in ctxt:
+                  for raw_ln in ctxt.splitlines():
+                      if ("MmAllocatePhysicalMemory" in raw_ln or "MmFreePhysicalMemory" in raw_ln) and len(mm_raw_hits) < 20:
+                          mm_raw_hits.append(f"{os.path.basename(cf)}: {raw_ln.strip()}")
+
               need_ce50 = "DEFINE_REX_FUNC(sub_8363CE50)" in ctxt
               need_5378 = "DEFINE_REX_FUNC(sub_82385378)" in ctxt
               need_b790 = "DEFINE_REX_FUNC(sub_8241B790)" in ctxt
               need_7888 = "DEFINE_REX_FUNC(sub_83657888)" in ctxt
-              need_tr_e6b8 = "DEFINE_REX_FUNC(sub_8235E6B8)" in ctxt
               need_tr_4180 = "DEFINE_REX_FUNC(sub_83304180)" in ctxt
               need_tr_9aa0 = "DEFINE_REX_FUNC(sub_83249AA0)" in ctxt
-              need_excreate = "__imp__ExCreateThread(" in ctxt
-              need_resume = ("__imp__NtResumeThread(" in ctxt) or ("__imp__KeResumeThread(" in ctxt)
-              if not (need_ce50 or need_5378 or need_b790 or need_7888 or need_tr_e6b8 or need_tr_4180 or need_tr_9aa0 or need_excreate or need_resume):
+              need_mm = (
+                  "__imp__MmAllocatePhysicalMemoryEx(" in ctxt
+                  or "__imp__MmAllocatePhysicalMemory(" in ctxt
+                  or "__imp__MmFreePhysicalMemory(" in ctxt
+                  or "__imp__NtReadFile(" in ctxt
+              )
+              if not (need_ce50 or need_5378 or need_b790 or need_7888 or need_tr_4180 or need_tr_9aa0 or need_mm):
                   continue
 
               chunks = split_top_level_chunks(ctxt)
               new_chunks = []
               need_thread_headers = False
               need_fiber_headers = False
-              need_trace_headers = False
+              need_watch_headers = False
 
               for ch in chunks:
                   if need_ce50 and "DEFINE_REX_FUNC(sub_8363CE50)" in ch and "sub_8363CE50" not in fc3_boot_patched:
-                      # Keep the REAL generated sub_8363CE50 as `_fc3_orig_sub_8363CE50` (with REX_MUSTTAIL removed)!
                       orig_ce50 = ch.replace(
                           "DEFINE_REX_FUNC(sub_8363CE50)",
                           "static void _fc3_orig_sub_8363CE50(PPCContext& ctx, uint8_t* base)",
@@ -1465,7 +1429,7 @@ jobs:
                         inline bool Fc3EnsureHostStack(Fc3GuestFiber* f) {{
                           if (!f->stack_mem) {{
                             const size_t guard = static_cast<size_t>(::getpagesize());
-                            constexpr size_t kStackSize = 4u * 1024u * 1024u;  // 4 MB virtual (matches F-Cry3-NX kFiberStack!)
+                            constexpr size_t kStackSize = 4u * 1024u * 1024u;
                             void* mem = ::mmap(nullptr, guard + kStackSize, PROT_READ | PROT_WRITE,
                                                MAP_PRIVATE | MAP_ANON, -1, 0);
                             if (mem != MAP_FAILED && mem != nullptr) {{
@@ -1606,84 +1570,9 @@ jobs:
                       """).lstrip("\n")
                       new_chunks.append(orig_ce50 + "\n" + fiber_impl + "\n")
                       need_fiber_headers = True
-                      need_trace_headers = True
                       fc3_boot_patched.add("sub_8363CE50")
-                      audit.append(
-                          f"[FC3-BOOTFIX] Replaced sub_8363CE50 in {os.path.basename(cf)} with SwitchToFiber v6 + FIBER-START trace"
-                      )
+                      audit.append(f"[FC3-BOOTFIX] Replaced sub_8363CE50 in {os.path.basename(cf)} with SwitchToFiber v6")
                       continue
-
-                  if need_tr_e6b8 and "DEFINE_REX_FUNC(sub_8235E6B8)" in ch and "trace_8235E6B8" not in fc3_boot_patched and "REX_FUNC_PROLOGUE();" in ch:
-                      tr_e6b8 = (
-                          "REX_FUNC_PROLOGUE();\n"
-                          "  {\n"
-                          "    static std::atomic<uint32_t> _fc3_e6_n{0};\n"
-                          "    static std::atomic<uint32_t> _fc3_e6_nz{0};\n"
-                          "    const u32 _r3 = ctx.r3.u32;\n"
-                          "    const bool _ok = (_r3 >= 0x40000000u && !(_r3 >= 0x50000000u && _r3 < 0x70000000u) && _r3 < 0xFFF00000u);\n"
-                          "    const u32 _m4 = _ok ? REX_LOAD_U32(_r3 + 4) : 0xBAD00000u;\n"
-                          "    const uint32_t _n = _fc3_e6_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                          "    const bool _got_nz = (_ok && _m4 != 0u && _fc3_e6_nz.exchange(1u, std::memory_order_relaxed) == 0u);\n"
-                          "    if (_n <= 32u || _got_nz) {\n"
-                          "      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
-                          "        if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
-                          "          std::fprintf(_f, \"[FC3-TRACE 8235E6B8 #%u] lr=0x%08X r3=0x%08X [r3+4]=0x%08X r13=0x%08X%s\\n\",\n"
-                          "                       static_cast<unsigned>(_n), static_cast<unsigned>(ctx.lr),\n"
-                          "                       static_cast<unsigned>(_r3), static_cast<unsigned>(_m4),\n"
-                          "                       static_cast<unsigned>(ctx.r13.u32), _got_nz ? \" FIRST-NONZERO\" : \"\");\n"
-                          "          std::fclose(_f);\n"
-                          "        }\n"
-                          "      }\n"
-                          "    }\n"
-                          "  }"
-                      )
-                      ch = ch.replace("REX_FUNC_PROLOGUE();", tr_e6b8, 1)
-                      _wlbl = "loc_8235E6F8:"
-                      if _wlbl in ch:
-                          wait_snip = (
-                              "  {\n"
-                              "    // FC3 v8: experiment \"race vs wrong parameter\" for the job-worker loop\n"
-                              "    const u32 _w_r31 = ctx.r31.u32;\n"
-                              "    const bool _w_ok = (_w_r31 >= 0x40000000u && !(_w_r31 >= 0x50000000u && _w_r31 < 0x70000000u) && _w_r31 < 0xFFF00000u);\n"
-                              "    if (_w_ok && REX_LOAD_U32(_w_r31 + 4) == 0u) {\n"
-                              "      static std::atomic<uint32_t> _fc3_w_n{0};\n"
-                              "      static std::atomic<uint32_t> _fc3_w_budget{6};\n"
-                              "      uint32_t _b = _fc3_w_budget.load(std::memory_order_relaxed);\n"
-                              "      bool _took = false;\n"
-                              "      while (_b > 0u && !_took) {\n"
-                              "        _took = _fc3_w_budget.compare_exchange_weak(_b, _b - 1u, std::memory_order_relaxed);\n"
-                              "      }\n"
-                              "      int _waited_ms = 0;\n"
-                              "      u32 _val = 0u;\n"
-                              "      if (_took) {\n"
-                              "        for (; _waited_ms < 2000; ++_waited_ms) {\n"
-                              "          std::this_thread::sleep_for(std::chrono::milliseconds(1));\n"
-                              "          _val = REX_LOAD_U32(_w_r31 + 4);\n"
-                              "          if (_val != 0u) break;\n"
-                              "        }\n"
-                              "      }\n"
-                              "      const uint32_t _n = _fc3_w_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                              "      if (_n <= 24u) {\n"
-                              "      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
-                              "        if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
-                              "          std::fprintf(_f, \"[FC3-TRACE WAIT-OWNER #%u] r31=0x%08X lr=0x%08X took=%d waited_ms=%d owner_now=0x%08X%s\\n\",\n"
-                              "                       static_cast<unsigned>(_n), static_cast<unsigned>(_w_r31), static_cast<unsigned>(ctx.lr),\n"
-                              "                       (int)_took, _waited_ms, static_cast<unsigned>(_val), (_took && _val != 0u) ? \" APPEARED(race!)\" : (_took ? \" NEVER(wrong param?)\" : \" budget-exhausted\"));\n"
-                              "          std::fclose(_f);\n"
-                              "        }\n"
-                              "      }\n"
-                              "      }\n"
-                              "    }\n"
-                              "  }"
-                          )
-                          ch = ch.replace(_wlbl, _wlbl + "\n" + wait_snip, 1)
-                          fc3_boot_patched.add("wait_8235E6B8")
-                          audit.append(f"[FC3-TRACE] Added bounded wait-for-owner at loc_8235E6F8 in sub_8235E6B8 ({os.path.basename(cf)})")
-                      else:
-                          audit.append("[FC3-TRACE] WARNING: loc_8235E6F8 label NOT found in sub_8235E6B8 -> wait-for-owner NOT added")
-                      need_trace_headers = True
-                      fc3_boot_patched.add("trace_8235E6B8")
-                      audit.append(f"[FC3-TRACE] Instrumented sub_8235E6B8 entry (r3, [r3+4], r13) in {os.path.basename(cf)}")
 
                   if need_tr_4180 and "DEFINE_REX_FUNC(sub_83304180)" in ch and "trace_83304180" not in fc3_boot_patched and "REX_FUNC_PROLOGUE();" in ch:
                       tr_4180 = (
@@ -1693,54 +1582,84 @@ jobs:
                           "    static std::atomic<uint32_t> _fc3_41_an{0};\n"
                           "    const uint32_t _n = _fc3_41_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
                           "    const u32 _r3 = ctx.r3.u32;\n"
-                          "    const bool _ok = (_r3 >= 0x40000000u && !(_r3 >= 0x50000000u && _r3 < 0x70000000u) && _r3 < 0xFFF00000u);\n"
+                          "    auto _vp = [](u32 a) noexcept -> bool {\n"
+                          "      return a >= 0x40000000u && !(a >= 0x50000000u && a < 0x70000000u) && a < 0xFFF00000u;\n"
+                          "    };\n"
+                          "    const bool _ok = _vp(_r3);\n"
                           "    const u32 _m16 = _ok ? REX_LOAD_U32(_r3 + 16) : 0u;\n"
                           "    const u32 _m20 = _ok ? REX_LOAD_U32(_r3 + 20) : 0u;\n"
-                          "    const bool _ok16 = _ok && (_m16 >= 0x40000000u && !(_m16 >= 0x50000000u && _m16 < 0x70000000u) && _m16 < 0xFFF00000u);\n"
-                          "    const bool _ok20 = _ok && (_m20 >= 0x40000000u && !(_m20 >= 0x50000000u && _m20 < 0x70000000u) && _m20 < 0xFFF00000u);\n"
-                          "    const u32 _vt16 = _ok16 ? REX_LOAD_U32(_m16 + 0) : 0u;\n"
-                          "    const u32 _vt20 = _ok20 ? REX_LOAD_U32(_m20 + 0) : 0u;\n"
-                          "    const bool _okv16 = _ok16 && (_vt16 >= 0x40000000u && !(_vt16 >= 0x50000000u && _vt16 < 0x70000000u) && _vt16 < 0xFFF00000u);\n"
-                          "    const bool _okv20 = _ok20 && (_vt20 >= 0x40000000u && !(_vt20 >= 0x50000000u && _vt20 < 0x70000000u) && _vt20 < 0xFFF00000u);\n"
-                          "    const u32 _s16 = _okv16 ? REX_LOAD_U32(_vt16 + 16) : 0u;\n"
-                          "    const u32 _s20 = _okv20 ? REX_LOAD_U32(_vt20 + 16) : 0u;\n"
-                          "    const bool _anom = (!_ok) || (!_okv16) || (!_okv20) || _s16 == 0u || _s20 == 0u;\n"
-                          "    if (_n <= 16u || (_anom && _fc3_41_an.fetch_add(1, std::memory_order_relaxed) < 64u)) {\n"
+                          "    const u32 _vt16 = _vp(_m16) ? REX_LOAD_U32(_m16 + 0) : 0u;\n"
+                          "    const u32 _vt20 = _vp(_m20) ? REX_LOAD_U32(_m20 + 0) : 0u;\n"
+                          "    if (_n == 1u && _vp(_m16) && _vt16 != 0u) {\n"
+                          "      Fc3WatchRegisterO16(_m16, _vt16);\n"
                           "      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
                           "        if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
-                          "          std::fprintf(_f, \"[FC3-TRACE 83304180 #%u%s] lr=0x%08X r3=0x%08X ok=%d%d%d%d o16=0x%08X vt16=0x%08X slot4_16=0x%08X o20=0x%08X vt20=0x%08X slot4_20=0x%08X r4=0x%08X\\n\",\n"
-                          "                       static_cast<unsigned>(_n), _anom ? \" ANOMALY\" : \"\", static_cast<unsigned>(ctx.lr), static_cast<unsigned>(_r3),\n"
-                          "                       (int)_ok, (int)_okv16, (int)_okv20, (int)(_s16 != 0u && _s20 != 0u),\n"
-                          "                       static_cast<unsigned>(_m16), static_cast<unsigned>(_vt16), static_cast<unsigned>(_s16),\n"
-                          "                       static_cast<unsigned>(_m20), static_cast<unsigned>(_vt20), static_cast<unsigned>(_s20),\n"
-                          "                       static_cast<unsigned>(ctx.r4.u32));\n"
+                          "          std::fprintf(_f, \"[FC3-WATCH ARMED] o16=0x%08X (phys=0x%08X) vt16=0x%08X o20=0x%08X vt20=0x%08X\\n\",\n"
+                          "                       static_cast<unsigned>(_m16), static_cast<unsigned>(_m16 & 0x1FFFFFFFu),\n"
+                          "                       static_cast<unsigned>(_vt16), static_cast<unsigned>(_m20), static_cast<unsigned>(_vt20));\n"
+                          "          std::fprintf(_f, \"[FC3-WATCH BEFORE o16-16..+44]\");\n"
+                          "          for (int _off = -16; _off <= 44; _off += 4) {\n"
+                          "            std::fprintf(_f, \" %+d:%08X\", _off, static_cast<unsigned>(REX_LOAD_U32(static_cast<u32>(_m16 + _off))));\n"
+                          "          }\n"
+                          "          std::fprintf(_f, \"\\n\");\n"
                           "          std::fclose(_f);\n"
+                          "        }\n"
+                          "      }\n"
+                          "    }\n"
+                          "    const u32 _exp_vt = Fc3WatchGetVt16();\n"
+                          "    const bool _corrupt = (_exp_vt != 0u && _vt16 != _exp_vt);\n"
+                          "    if (_corrupt) {\n"
+                          "      const uint32_t _an = _fc3_41_an.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                          "      if (_an <= 4u) {\n"
+                          "        if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
+                          "          if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
+                          "            std::fprintf(_f, \"[FC3-WATCH CORRUPTED in 83304180 #%u] o16=0x%08X expected_vt=0x%08X now_vt=0x%08X lr=0x%08X r13=0x%08X\\n\",\n"
+                          "                         static_cast<unsigned>(_n), static_cast<unsigned>(_m16),\n"
+                          "                         static_cast<unsigned>(_exp_vt), static_cast<unsigned>(_vt16),\n"
+                          "                         static_cast<unsigned>(ctx.lr), static_cast<unsigned>(ctx.r13.u32));\n"
+                          "            if (_an == 1u && _vp(_m16)) {\n"
+                          "              std::fprintf(_f, \"[FC3-WATCH AFTER o16-32..+92]\");\n"
+                          "              for (int _off = -32; _off <= 92; _off += 4) {\n"
+                          "                std::fprintf(_f, \" %+d:%08X\", _off, static_cast<unsigned>(REX_LOAD_U32(static_cast<u32>(_m16 + _off))));\n"
+                          "              }\n"
+                          "              std::fprintf(_f, \"\\n\");\n"
+                          "              if (_vp(_vt16)) {\n"
+                          "                std::fprintf(_f, \"[FC3-WATCH AT vt16=0x%08X +0..+28]\", static_cast<unsigned>(_vt16));\n"
+                          "                for (int _off = 0; _off <= 28; _off += 4) {\n"
+                          "                  std::fprintf(_f, \" +%d:%08X\", _off, static_cast<unsigned>(REX_LOAD_U32(static_cast<u32>(_vt16 + _off))));\n"
+                          "                }\n"
+                          "                std::fprintf(_f, \"\\n\");\n"
+                          "              }\n"
+                          "            }\n"
+                          "            std::fclose(_f);\n"
+                          "          }\n"
                           "        }\n"
                           "      }\n"
                           "    }\n"
                           "  }"
                       )
                       ch = ch.replace("REX_FUNC_PROLOGUE();", tr_4180, 1)
-                      need_trace_headers = True
+                      need_watch_headers = True
                       fc3_boot_patched.add("trace_83304180")
-                      audit.append(f"[FC3-TRACE] Instrumented sub_83304180 entry (lr, r3, [r3+16], [r3+20]) in {os.path.basename(cf)}")
+                      audit.append(f"[FC3-WATCH] Armed o16 BEFORE/AFTER 128-byte memory corruption watcher in sub_83304180 ({os.path.basename(cf)})")
 
                   if need_tr_9aa0 and "DEFINE_REX_FUNC(sub_83249AA0)" in ch and "trace_83249AA0" not in fc3_boot_patched and "REX_FUNC_PROLOGUE();" in ch:
                       tr_9aa0 = (
                           "REX_FUNC_PROLOGUE();\n"
                           "  {\n"
                           "    static std::atomic<uint32_t> _fc3_9a_n{0};\n"
-                          "    static std::atomic<uint32_t> _fc3_9a_an{0};\n"
+                          "    static std::atomic<uint32_t> _fc3_9a_hit{0};\n"
                           "    const uint32_t _n = _fc3_9a_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                          "    const u32 _r3 = ctx.r3.u32;\n"
-                          "    const bool _anom = !(_r3 >= 0x40000000u && !(_r3 >= 0x50000000u && _r3 < 0x70000000u) && _r3 < 0xFFF00000u);\n"
-                          "    if (_n <= 16u || (_anom && _fc3_9a_an.fetch_add(1, std::memory_order_relaxed) < 64u)) {\n"
+                          "    const u32 _wo = Fc3WatchGetO16();\n"
+                          "    const u32 _wv = Fc3WatchGetVt16();\n"
+                          "    const u32 _cur = (_wo != 0u) ? REX_LOAD_U32(_wo) : 0u;\n"
+                          "    if (_wo != 0u && _wv != 0u && _cur != _wv && _fc3_9a_hit.exchange(1u, std::memory_order_relaxed) == 0u) {\n"
                           "      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
                           "        if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
-                          "          std::fprintf(_f, \"[FC3-TRACE 83249AA0 #%u%s] lr=0x%08X r3=0x%08X r4=0x%08X r5=0x%08X r13=0x%08X\\n\",\n"
-                          "                       static_cast<unsigned>(_n), _anom ? \" ANOMALY\" : \"\", static_cast<unsigned>(ctx.lr),\n"
-                          "                       static_cast<unsigned>(_r3), static_cast<unsigned>(ctx.r4.u32),\n"
-                          "                       static_cast<unsigned>(ctx.r5.u32), static_cast<unsigned>(ctx.r13.u32));\n"
+                          "          std::fprintf(_f, \"[FC3-WATCH ALREADY-CORRUPT at 83249AA0 #%u] o16=0x%08X now_vt=0x%08X r3=0x%08X lr=0x%08X\\n\",\n"
+                          "                       static_cast<unsigned>(_n), static_cast<unsigned>(_wo),\n"
+                          "                       static_cast<unsigned>(_cur), static_cast<unsigned>(ctx.r3.u32),\n"
+                          "                       static_cast<unsigned>(ctx.lr));\n"
                           "          std::fclose(_f);\n"
                           "        }\n"
                           "      }\n"
@@ -1748,65 +1667,147 @@ jobs:
                           "  }"
                       )
                       ch = ch.replace("REX_FUNC_PROLOGUE();", tr_9aa0, 1)
-                      need_trace_headers = True
+                      need_watch_headers = True
                       fc3_boot_patched.add("trace_83249AA0")
-                      audit.append(f"[FC3-TRACE] Instrumented sub_83249AA0 entry (lr, r3, r4, r5) in {os.path.basename(cf)}")
+                      audit.append(f"[FC3-WATCH] Armed o16 state probe in sub_83249AA0 ({os.path.basename(cf)})")
 
-                  if need_excreate and "__imp__ExCreateThread(" in ch:
-                      def repl_excreate(m):
+                  if need_mm and "__imp__MmAllocatePhysicalMemoryEx(" in ch:
+                      def repl_mm_ex(m):
                           ind, is_tail = m.group(1), bool(m.group(2))
-                          log_blk = (
+                          blk = (
                               f"{ind}{{\n"
-                              f"{ind}  static std::atomic<uint32_t> _fc3_ect_n{{0}};\n"
-                              f"{ind}  const uint32_t _n = _fc3_ect_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                              f"{ind}  if (_n <= 48u) {{\n"
+                              f"{ind}  const u32 _fl = ctx.r3.u32, _sz = ctx.r4.u32, _pr = ctx.r5.u32;\n"
+                              f"{ind}  const u32 _mn = ctx.r6.u32, _mx = ctx.r7.u32, _al = ctx.r8.u32, _lr = static_cast<u32>(ctx.lr);\n"
+                              f"{ind}  __imp__MmAllocatePhysicalMemoryEx(ctx, base);\n"
+                              f"{ind}  const u32 _ret = ctx.r3.u32;\n"
+                              f"{ind}  const u32 _phys = _ret & 0x1FFFFFFFu;\n"
+                              f"{ind}  const u32 _wo = Fc3WatchGetO16();\n"
+                              f"{ind}  const u32 _wphys = _wo & 0x1FFFFFFFu;\n"
+                              f"{ind}  const bool _ovl = (_wo != 0u && _ret != 0u && _sz > 0u && _wphys >= _phys && _wphys < _phys + _sz);\n"
+                              f"{ind}  const bool _rng = (_mn != 0u || _mx != 0xFFFFFFFFu);\n"
+                              f"{ind}  const bool _bad_rng = (_rng && _ret != 0u && (_phys < _mn || (_phys + _sz - 1u) > _mx));\n"
+                              f"{ind}  static std::atomic<uint32_t> _fc3_mmx_n{{0}};\n"
+                              f"{ind}  const uint32_t _n = _fc3_mmx_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                              f"{ind}  if (_n <= 80u || _ovl || _bad_rng || _rng) {{\n"
                               f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
                               f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
-                              f"{ind}        std::fprintf(_f, \"[FC3-TRACE ExCreateThread #%u] lr=0x%08X stack=0x%08X xapi=0x%08X start=0x%08X start_ctx=0x%08X flags=0x%08X\\n\",\n"
-                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(ctx.lr),\n"
-                              f"{ind}                     static_cast<unsigned>(ctx.r4.u32), static_cast<unsigned>(ctx.r6.u32),\n"
-                              f"{ind}                     static_cast<unsigned>(ctx.r7.u32), static_cast<unsigned>(ctx.r8.u32),\n"
-                              f"{ind}                     static_cast<unsigned>(ctx.r9.u32));\n"
+                              f"{ind}        const u32 _cur = (_wo != 0u) ? REX_LOAD_U32(_wo) : 0u;\n"
+                              f"{ind}        std::fprintf(_f, \"[FC3-MM AllocEx #%u] lr=0x%08X sz=0x%08X fl=0x%X pr=0x%X min=0x%08X max=0x%08X al=0x%X -> ret=0x%08X (phys=0x%08X..0x%08X) [o16]=0x%08X%s%s\\n\",\n"
+                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr), static_cast<unsigned>(_sz),\n"
+                              f"{ind}                     static_cast<unsigned>(_fl), static_cast<unsigned>(_pr),\n"
+                              f"{ind}                     static_cast<unsigned>(_mn), static_cast<unsigned>(_mx), static_cast<unsigned>(_al),\n"
+                              f"{ind}                     static_cast<unsigned>(_ret), static_cast<unsigned>(_phys), static_cast<unsigned>(_phys + _sz),\n"
+                              f"{ind}                     static_cast<unsigned>(_cur), _ovl ? \" ***OVERLAPS-O16***\" : \"\", _bad_rng ? \" ***OUTSIDE-RANGE***\" : \"\");\n"
                               f"{ind}        std::fclose(_f);\n"
                               f"{ind}      }}\n"
                               f"{ind}    }}\n"
                               f"{ind}  }}\n"
-                              f"{ind}}}\n"
+                              f"{ind}}}"
                           )
-                          tail_call = f"{ind}REX_MUSTTAIL return __imp__ExCreateThread(ctx, base);" if is_tail else f"{ind}__imp__ExCreateThread(ctx, base);"
-                          return log_blk + tail_call
-                      ch_new, n_ect = pat_excreate.subn(repl_excreate, ch)
-                      if n_ect > 0:
-                          ch = ch_new
-                          excreate_sites += n_ect
-                          need_trace_headers = True
+                          return blk + (f"\n{ind}return;" if is_tail else "")
+                      ch, n_m = pat_mm_ex.subn(repl_mm_ex, ch)
+                      if n_m > 0:
+                          mm_alloc_ex_sites += n_m
+                          need_watch_headers = True
 
-                  if need_resume and ("__imp__NtResumeThread(" in ch or "__imp__KeResumeThread(" in ch):
-                      def repl_resume(m):
-                          ind, is_tail, fn = m.group(1), bool(m.group(2)), m.group(3)
-                          log_blk = (
+                  if need_mm and "__imp__MmAllocatePhysicalMemory(" in ch:
+                      def repl_mm_al(m):
+                          ind, is_tail = m.group(1), bool(m.group(2))
+                          blk = (
                               f"{ind}{{\n"
-                              f"{ind}  static std::atomic<uint32_t> _fc3_rs_n{{0}};\n"
-                              f"{ind}  const uint32_t _n = _fc3_rs_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                              f"{ind}  if (_n <= 64u) {{\n"
+                              f"{ind}  const u32 _fl = ctx.r3.u32, _sz = ctx.r4.u32, _pr = ctx.r5.u32, _lr = static_cast<u32>(ctx.lr);\n"
+                              f"{ind}  __imp__MmAllocatePhysicalMemory(ctx, base);\n"
+                              f"{ind}  const u32 _ret = ctx.r3.u32;\n"
+                              f"{ind}  const u32 _phys = _ret & 0x1FFFFFFFu;\n"
+                              f"{ind}  const u32 _wo = Fc3WatchGetO16();\n"
+                              f"{ind}  const u32 _wphys = _wo & 0x1FFFFFFFu;\n"
+                              f"{ind}  const bool _ovl = (_wo != 0u && _ret != 0u && _sz > 0u && _wphys >= _phys && _wphys < _phys + _sz);\n"
+                              f"{ind}  static std::atomic<uint32_t> _fc3_mma_n{{0}};\n"
+                              f"{ind}  const uint32_t _n = _fc3_mma_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                              f"{ind}  if (_n <= 80u || _ovl) {{\n"
                               f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
                               f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
-                              f"{ind}        std::fprintf(_f, \"[FC3-TRACE Resume #%u {fn}] lr=0x%08X r3=0x%08X r4=0x%08X\\n\",\n"
-                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(ctx.lr),\n"
-                              f"{ind}                     static_cast<unsigned>(ctx.r3.u32), static_cast<unsigned>(ctx.r4.u32));\n"
+                              f"{ind}        std::fprintf(_f, \"[FC3-MM Alloc #%u] lr=0x%08X sz=0x%08X fl=0x%X pr=0x%X -> ret=0x%08X (phys=0x%08X..0x%08X)%s\\n\",\n"
+                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr), static_cast<unsigned>(_sz),\n"
+                              f"{ind}                     static_cast<unsigned>(_fl), static_cast<unsigned>(_pr),\n"
+                              f"{ind}                     static_cast<unsigned>(_ret), static_cast<unsigned>(_phys), static_cast<unsigned>(_phys + _sz),\n"
+                              f"{ind}                     _ovl ? \" ***OVERLAPS-O16***\" : \"\");\n"
+                              f"{ind}        std::fclose(_f);\n"
+                              f"{ind}      }}\n"
+                              f"{ind}    }}\n"
+                              f"{ind}  }}\n"
+                              f"{ind}}}"
+                          )
+                          return blk + (f"\n{ind}return;" if is_tail else "")
+                      ch, n_m = pat_mm_al.subn(repl_mm_al, ch)
+                      if n_m > 0:
+                          mm_alloc_sites += n_m
+                          need_watch_headers = True
+
+                  if need_mm and "__imp__MmFreePhysicalMemory(" in ch:
+                      def repl_mm_fr(m):
+                          ind, is_tail = m.group(1), bool(m.group(2))
+                          blk = (
+                              f"{ind}{{\n"
+                              f"{ind}  const u32 _ty = ctx.r3.u32, _ba = ctx.r4.u32, _lr = static_cast<u32>(ctx.lr);\n"
+                              f"{ind}  const u32 _wo = Fc3WatchGetO16();\n"
+                              f"{ind}  const u32 _phys = _ba & 0x1FFFFFFFu, _wphys = _wo & 0x1FFFFFFFu;\n"
+                              f"{ind}  const bool _near = (_wo != 0u && _wphys >= _phys && _wphys < _phys + 0x04000000u);\n"
+                              f"{ind}  static std::atomic<uint32_t> _fc3_mmf_n{{0}};\n"
+                              f"{ind}  const uint32_t _n = _fc3_mmf_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                              f"{ind}  if (_n <= 40u || _near) {{\n"
+                              f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
+                              f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
+                              f"{ind}        std::fprintf(_f, \"[FC3-MM Free #%u] lr=0x%08X type=0x%X addr=0x%08X (phys=0x%08X)%s\\n\",\n"
+                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr),\n"
+                              f"{ind}                     static_cast<unsigned>(_ty), static_cast<unsigned>(_ba), static_cast<unsigned>(_phys),\n"
+                              f"{ind}                     _near ? \" ***NEAR-O16***\" : \"\");\n"
                               f"{ind}        std::fclose(_f);\n"
                               f"{ind}      }}\n"
                               f"{ind}    }}\n"
                               f"{ind}  }}\n"
                               f"{ind}}}\n"
                           )
-                          tail_call = f"{ind}REX_MUSTTAIL return __imp__{fn}(ctx, base);" if is_tail else f"{ind}__imp__{fn}(ctx, base);"
-                          return log_blk + tail_call
-                      ch_new, n_rs = pat_resume.subn(repl_resume, ch)
-                      if n_rs > 0:
-                          ch = ch_new
-                          resume_sites += n_rs
-                          need_trace_headers = True
+                          tail_call = f"{ind}REX_MUSTTAIL return __imp__MmFreePhysicalMemory(ctx, base);" if is_tail else f"{ind}__imp__MmFreePhysicalMemory(ctx, base);"
+                          return blk + tail_call
+                      ch, n_m = pat_mm_fr.subn(repl_mm_fr, ch)
+                      if n_m > 0:
+                          mm_free_sites += n_m
+                          need_watch_headers = True
+
+                  if need_mm and "__imp__NtReadFile(" in ch:
+                      def repl_nt_rd(m):
+                          ind, is_tail = m.group(1), bool(m.group(2))
+                          blk = (
+                              f"{ind}{{\n"
+                              f"{ind}  const u32 _buf = ctx.r8.u32, _len = ctx.r9.u32, _lr = static_cast<u32>(ctx.lr);\n"
+                              f"{ind}  const u32 _wo = Fc3WatchGetO16(), _wv = Fc3WatchGetVt16();\n"
+                              f"{ind}  const u32 _pre = (_wo != 0u) ? REX_LOAD_U32(_wo) : 0u;\n"
+                              f"{ind}  __imp__NtReadFile(ctx, base);\n"
+                              f"{ind}  if (_wo != 0u) {{\n"
+                              f"{ind}    const u32 _post = REX_LOAD_U32(_wo);\n"
+                              f"{ind}    const bool _vovl = (_buf != 0u && _len > 0u && _wo >= _buf && _wo < _buf + _len);\n"
+                              f"{ind}    const bool _povl = (_buf >= 0xA0000000u && _len > 0u && (_wo & 0x1FFFFFFFu) >= (_buf & 0x1FFFFFFFu) && (_wo & 0x1FFFFFFFu) < (_buf & 0x1FFFFFFFu) + _len);\n"
+                              f"{ind}    const bool _flipped = (_wv != 0u && _pre == _wv && _post != _wv);\n"
+                              f"{ind}    if (_vovl || _povl || _flipped) {{\n"
+                              f"{ind}      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
+                              f"{ind}        if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
+                              f"{ind}          std::fprintf(_f, \"[FC3-MM NtReadFile-HIT-O16] lr=0x%08X buf=0x%08X len=0x%08X status=0x%08X pre=0x%08X post=0x%08X%s\\n\",\n"
+                              f"{ind}                       static_cast<unsigned>(_lr), static_cast<unsigned>(_buf), static_cast<unsigned>(_len),\n"
+                              f"{ind}                       static_cast<unsigned>(ctx.r3.u32), static_cast<unsigned>(_pre), static_cast<unsigned>(_post),\n"
+                              f"{ind}                       _flipped ? \" ***SMASHED-BY-NTREADFILE***\" : \"\");\n"
+                              f"{ind}          std::fclose(_f);\n"
+                              f"{ind}        }}\n"
+                              f"{ind}      }}\n"
+                              f"{ind}    }}\n"
+                              f"{ind}  }}\n"
+                              f"{ind}}}"
+                          )
+                          return blk + (f"\n{ind}return;" if is_tail else "")
+                      ch, n_m = pat_nt_rd.subn(repl_nt_rd, ch)
+                      if n_m > 0:
+                          nt_read_sites += n_m
+                          need_watch_headers = True
 
                   if need_5378 and "DEFINE_REX_FUNC(sub_82385378)" in ch and "sub_82385378" not in fc3_boot_patched:
                       guard_5378 = (
@@ -1911,7 +1912,7 @@ jobs:
                   new_chunks.append(ch)
 
               out_cf = "".join(new_chunks)
-              if need_thread_headers or need_fiber_headers or need_trace_headers:
+              if need_thread_headers or need_fiber_headers or need_watch_headers:
                   hdrs = []
                   if need_fiber_headers:
                       hdrs.extend([
@@ -1927,9 +1928,15 @@ jobs:
                       ])
                   if need_thread_headers:
                       hdrs.extend(["#include <chrono>", "#include <cstdlib>", "#include <thread>"])
-                  if need_trace_headers:
-                      hdrs.extend(["#include <atomic>", "#include <chrono>", "#include <cstdio>", "#include <cstdlib>", "#include <thread>"])
+                  if need_watch_headers:
+                      hdrs.extend(["#include <atomic>", "#include <cstdio>", "#include <cstdlib>"])
                   hdr_blk = "\n".join(sorted(set(hdrs))) + "\n"
+                  if need_watch_headers:
+                      hdr_blk += (
+                          'extern "C" void Fc3WatchRegisterO16(uint32_t addr, uint32_t vt) noexcept;\n'
+                          'extern "C" uint32_t Fc3WatchGetO16() noexcept;\n'
+                          'extern "C" uint32_t Fc3WatchGetVt16() noexcept;\n'
+                      )
                   m_inc = re.search(r'(?m)^#include\s+.*$', out_cf)
                   if m_inc:
                       out_cf = out_cf[:m_inc.end()] + "\n" + hdr_blk + out_cf[m_inc.end():]
@@ -1938,16 +1945,25 @@ jobs:
               with open(cf, "w", encoding="utf-8") as f:
                   f.write(out_cf)
 
-          if excreate_sites:
-              audit.append(f"[FC3-TRACE] Instrumented {excreate_sites} __imp__ExCreateThread call site(s) (zero runtime rebuild!)")
-          audit.append(f"[FC3-TRACE] Instrumented {resume_sites} NtResumeThread/KeResumeThread call site(s)")
-          fc3_log.append(f"[FC3-BOOTFIX] Applied generated-code patches: {sorted(fc3_boot_patched)}, ExCreateThread sites={excreate_sites}, Resume sites={resume_sites}\n")
+          audit.append(
+              f"[FC3-WATCH] Instrumented MmAllocEx={mm_alloc_ex_sites}, MmAlloc={mm_alloc_sites}, "
+              f"MmFree={mm_free_sites}, NtReadFile={nt_read_sites} (zero runtime rebuild!)"
+          )
+          fc3_log.append(f"[FC3-BOOTFIX] Patches: {sorted(fc3_boot_patched)}, MmAllocEx={mm_alloc_ex_sites}, MmAlloc={mm_alloc_sites}, MmFree={mm_free_sites}, NtReadFile={nt_read_sites}\n")
+          if mm_raw_hits:
+              fc3_log.append("[MM-RAW-HITS]\n  " + "\n  ".join(mm_raw_hits) + "\n")
 
           # 5. Создаём чистый game_fixes.cpp специально для Far Cry 3 (БЕЗ адресов Росомахи!)
           gf_lines = []
           if pch_hdr:
               gf_lines.append(f'#include "{pch_hdr}"')
+          gf_lines.append("#include <atomic>")
+          gf_lines.append("#include <cstdint>")
           gf_lines.append("#include <rex/logging/log_category.h>")
+          gf_lines.append("namespace { std::atomic<uint32_t> g_fc3_w_o16{0}, g_fc3_w_vt16{0}; }")
+          gf_lines.append('extern "C" void Fc3WatchRegisterO16(uint32_t addr, uint32_t vt) noexcept { g_fc3_w_vt16.store(vt, std::memory_order_release); g_fc3_w_o16.store(addr, std::memory_order_release); }')
+          gf_lines.append('extern "C" uint32_t Fc3WatchGetO16() noexcept { return g_fc3_w_o16.load(std::memory_order_acquire); }')
+          gf_lines.append('extern "C" uint32_t Fc3WatchGetVt16() noexcept { return g_fc3_w_vt16.load(std::memory_order_acquire); }')
           gf_lines.append("")
           gf_lines.append("// Far Cry 3 (Xbox 360, Title ID 5553088C) — clean A19 iOS hook & ARM64 fiber-switch layer")
           gf_lines.append("#if defined(__aarch64__) && defined(__APPLE__)")

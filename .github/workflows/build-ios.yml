@@ -3130,6 +3130,9 @@ jobs:
             #endif
             }  // namespace
 
+            extern "C" __attribute__((visibility("default"))) bool Fc3TrySurviveGuestFaultC(int signo, siginfo_t* info, void* raw_ctx) noexcept;
+            extern "C" __attribute__((visibility("default"))) void Fc3ShieldInit(const char* log_path, uint64_t image_base, int enabled);
+
             extern "C" __attribute__((visibility("default")))
             bool Fc3TrySurviveGuestFaultC(int signo, siginfo_t* info, void* raw_ctx) noexcept {
               return Fc3TrySurviveGuestFaultImpl(signo, info, raw_ctx);
@@ -3160,6 +3163,34 @@ jobs:
             }
           """)
 
+          def insert_top_level_unconditional(src_text, snippet):
+              # Inserts `snippet` at top-level preprocessor depth == 0 (NEVER inside `#if defined(__linux__)`!)
+              # Priority 1: immediately before the first top-level `namespace ` line
+              # Priority 2: immediately after the last top-level `#include` line
+              # Fallback: prepend at offset 0
+              lines = src_text.splitlines(keepends=True)
+              pp_depth = 0
+              last_top_inc_idx = -1
+              first_top_ns_idx = -1
+              for idx_l, ln in enumerate(lines):
+                  st = ln.lstrip()
+                  if st.startswith("#"):
+                      if re.match(r'^#\s*(?:if|ifdef|ifndef)\b', st):
+                          pp_depth += 1
+                      elif re.match(r'^#\s*endif\b', st):
+                          pp_depth = max(0, pp_depth - 1)
+                      elif pp_depth == 0 and re.match(r'^#\s*include\b', st):
+                          last_top_inc_idx = idx_l
+                  elif pp_depth == 0 and first_top_ns_idx == -1 and re.match(r'^namespace\b', st):
+                      first_top_ns_idx = idx_l
+              if first_top_ns_idx != -1:
+                  lines.insert(first_top_ns_idx, "\n" + snippet + "\n")
+              elif last_top_inc_idx != -1:
+                  lines.insert(last_top_inc_idx + 1, "\n" + snippet + "\n")
+              else:
+                  lines.insert(0, snippet + "\n")
+              return "".join(lines)
+
           shield_patched = False
           crash_p = os.path.join(rex_src, "src/base/crash_posix.cpp")
           exh_p = os.path.join(rex_src, "src/base/exception_handler_posix.cpp")
@@ -3178,15 +3209,11 @@ jobs:
                       + f"\n  if (Fc3TrySurviveGuestFaultC({p1}, {p2}, {p3})) {{ return; }}"
                       + ctxt[m_rep.end():]
                   )
-                  inc_m = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', cnew, flags=re.M))
-                  if inc_m:
-                      cnew = cnew[:inc_m[-1].end()] + "\n" + shield_cpp + "\n" + cnew[inc_m[-1].end():]
-                  else:
-                      cnew = shield_cpp + "\n" + cnew
+                  cnew = insert_top_level_unconditional(cnew, shield_cpp)
                   with open(crash_p, "w", encoding="utf-8") as f:
                       f.write(cnew)
                   shield_patched = True
-                  msg = f"[PATCH-SDK-FC3] src/base/crash_posix.cpp::ReporterSignalHandler: injected FC3_FAULT_SHIELD ({p1}, {p2}, {p3})!"
+                  msg = f"[PATCH-SDK-FC3] src/base/crash_posix.cpp::ReporterSignalHandler: injected FC3_FAULT_SHIELD ({p1}, {p2}, {p3}) at top-level!"
                   print(msg)
                   sdk_fc3_log.append(msg + "\n")
 
@@ -3199,20 +3226,16 @@ jobs:
               m_fwd = pat_fwd.search(etxt)
               if m_fwd and "Fc3TrySurviveGuestFaultC" not in etxt:
                   p1, p2, p3 = m_fwd.group(2), m_fwd.group(3), m_fwd.group(4)
-                  fwd_decl = '\nextern "C" bool Fc3TrySurviveGuestFaultC(int, siginfo_t*, void*) noexcept;\n'
+                  fwd_decl = '#include <signal.h>\nextern "C" bool Fc3TrySurviveGuestFaultC(int, siginfo_t*, void*) noexcept;\n'
                   enew = (
                       etxt[:m_fwd.end()]
                       + f"\n  if (Fc3TrySurviveGuestFaultC({p1}, {p2}, {p3})) {{ return; }}"
                       + etxt[m_fwd.end():]
                   )
-                  inc_m = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', enew, flags=re.M))
-                  if inc_m:
-                      enew = enew[:inc_m[-1].end()] + fwd_decl + enew[inc_m[-1].end():]
-                  else:
-                      enew = fwd_decl + enew
+                  enew = insert_top_level_unconditional(enew, fwd_decl)
                   with open(exh_p, "w", encoding="utf-8") as f:
                       f.write(enew)
-                  msg = f"[PATCH-SDK-FC3] src/base/exception_handler_posix.cpp::ForwardUnclaimed: hooked Fc3TrySurviveGuestFaultC({p1}, {p2}, {p3})!"
+                  msg = f"[PATCH-SDK-FC3] src/base/exception_handler_posix.cpp::ForwardUnclaimed: hooked Fc3TrySurviveGuestFaultC({p1}, {p2}, {p3}) at top-level!"
                   print(msg)
                   sdk_fc3_log.append(msg + "\n")
 

@@ -4164,16 +4164,17 @@ jobs:
           CUR_SUBJ=$(git -C deps/XeniOS log -1 --format='%ci %s')
           echo "[XENIOS] Trying ref=$TARGET_REF -> $CUR_SHORT ($CUR_SUBJ)" | tee -a build_logs/opt_audit.log
 
+          ROOT_PWD="$PWD"
           FC3_APPLIED_PATCHES=""
           for patch in workspace/xenith/metal-driver/patches/*.patch; do
             bn=$(basename "$patch")
             echo "Applying Metal patch $bn on $CUR_SHORT..."
-            if git -C deps/XeniOS apply "$PWD/$patch" 2>/dev/null; then
+            if git -C deps/XeniOS apply "$ROOT_PWD/$patch" 2>/dev/null; then
               FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
-            elif git -C deps/XeniOS apply --ignore-whitespace --3way "$PWD/$patch" 2>/dev/null; then
+            elif git -C deps/XeniOS apply --ignore-whitespace --3way "$ROOT_PWD/$patch" 2>/dev/null; then
               echo "[XENIOS] Patch $bn applied via --3way" | tee -a build_logs/opt_audit.log
               FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
-            elif (cd deps/XeniOS && patch -p1 --fuzz=3 --batch --forward -i "$PWD/$patch" >/dev/null 2>&1); then
+            elif (cd deps/XeniOS && patch -p1 --fuzz=3 --batch --forward -i "$ROOT_PWD/$patch" >/dev/null 2>&1); then
               echo "[XENIOS] Patch $bn applied via patch --fuzz=3" | tee -a build_logs/opt_audit.log
               FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
             else
@@ -4635,7 +4636,6 @@ jobs:
           echo "[OK] Built FC3 A19 librexgpu-xenos-metal.dylib cleanly."
 
           XEOF
-          sed -i '' 's/^          //' /tmp/fc3_build_xenios_once.sh
           chmod +x /tmp/fc3_build_xenios_once.sh
 
           if [ "$XENIOS_REV" = "latest_auto" ]; then

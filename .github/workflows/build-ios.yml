@@ -36,6 +36,14 @@ on:
         options:
           - ultra
           - safe
+      xenios_rev:
+        description: "Версия XeniOS Metal (latest_auto — свежий upstream с автооткатом на 0761cac; 0761cac — мгновенный кэш v3)"
+        required: true
+        default: "latest_auto"
+        type: choice
+        options:
+          - latest_auto
+          - 0761cac
 
 jobs:
   build-fc3-ios-ipa:
@@ -1342,6 +1350,8 @@ jobs:
           xa_unreg_sites = 0
           xa_sub_sites = 0
           xma_crt_sites = 0
+          vdswap_sites = 0
+          xa_cb_dump = []
 
           pat_mm_ex = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmAllocatePhysicalMemoryEx\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
           pat_mm_fr = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmFreePhysicalMemory\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
@@ -1349,6 +1359,7 @@ jobs:
           pat_xa_unreg = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__XAudioUnregisterRenderDriverClient\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
           pat_xa_sub = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__XAudioSubmitRenderDriverFrame\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
           pat_xma_crt = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__XMACreateContext\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
+          pat_vdswap = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__VdSwap\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
 
           for cf in recomp_cpps:
               ctxt = open(cf, encoding="utf-8", errors="replace").read()
@@ -1364,8 +1375,10 @@ jobs:
                   or "__imp__XAudioUnregisterRenderDriverClient(" in ctxt
                   or "__imp__XAudioSubmitRenderDriverFrame(" in ctxt
                   or "__imp__XMACreateContext(" in ctxt
+                  or "DEFINE_REX_FUNC(sub_836BF6E0)" in ctxt
               )
-              if not (need_ce50 or need_5378 or need_b790 or need_7888 or need_tr_4180 or need_mm_ex or need_mm_fr or need_xa):
+              need_vdswap = "__imp__VdSwap(" in ctxt
+              if not (need_ce50 or need_5378 or need_b790 or need_7888 or need_tr_4180 or need_mm_ex or need_mm_fr or need_xa or need_vdswap):
                   continue
 
               chunks = split_top_level_chunks(ctxt)
@@ -1773,7 +1786,7 @@ jobs:
                               f"{ind}  const u32 _ret = ctx.r3.u32;\n"
                               f"{ind}  static std::atomic<uint32_t> _fc3_xas_c[8] = {{}};\n"
                               f"{ind}  static std::atomic<uint32_t> _fc3_xas_err{{0}};\n"
-                              f"{ind}  const uint32_t _slot = (_idx < 8u) ? _idx : 7u;\n"
+                              f"{ind}  const uint32_t _slot = (_idx & 7u);\n"
                               f"{ind}  const uint32_t _cn = _fc3_xas_c[_slot].fetch_add(1, std::memory_order_relaxed) + 1u;\n"
                               f"{ind}  const bool _is_err = (_ret != 0u && _fc3_xas_err.fetch_add(1, std::memory_order_relaxed) < 8u);\n"
                               f"{ind}  if (_cn <= 2u || _cn == 200u || _is_err) {{\n"
@@ -1827,6 +1840,84 @@ jobs:
                       if n_m > 0:
                           xma_crt_sites += n_m
                           need_watch_headers = True
+
+                  if need_xa and "DEFINE_REX_FUNC(sub_836BF6E0)" in ch and "trace_836BF6E0" not in fc3_boot_patched:
+                      xa_cb_dump.append(f"=== sub_836BF6E0 ({os.path.basename(cf)}, {len(ch)} bytes) ===\n{ch[:5000]}\n")
+                      if "REX_FUNC_PROLOGUE();" in ch:
+                          tr_cb = (
+                              "REX_FUNC_PROLOGUE();\n"
+                              "  {\n"
+                              "    const u32 _arg = ctx.r3.u32;\n"
+                              "    static std::atomic<uint32_t> _fc3_cb_args[8] = {};\n"
+                              "    static std::atomic<uint32_t> _fc3_cb_cnts[8] = {};\n"
+                              "    uint32_t _cn = 0u;\n"
+                              "    for (uint32_t _i = 0u; _i < 8u; ++_i) {\n"
+                              "      uint32_t _cur = _fc3_cb_args[_i].load(std::memory_order_acquire);\n"
+                              "      if (_cur == _arg) {\n"
+                              "        _cn = _fc3_cb_cnts[_i].fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                              "        break;\n"
+                              "      }\n"
+                              "      if (_cur == 0u) {\n"
+                              "        uint32_t _z = 0u;\n"
+                              "        if (_fc3_cb_args[_i].compare_exchange_strong(_z, _arg, std::memory_order_acq_rel) || _z == _arg) {\n"
+                              "          _cn = _fc3_cb_cnts[_i].fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                              "          break;\n"
+                              "        }\n"
+                              "      }\n"
+                              "    }\n"
+                              "    if (_cn == 1u || _cn == 200u) {\n"
+                              "      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
+                              "        if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
+                              "          std::fprintf(_f, \"[FC3-AUDIO CB 836BF6E0 #%u] arg=0x%08X\\n\",\n"
+                              "                       static_cast<unsigned>(_cn), static_cast<unsigned>(_arg));\n"
+                              "          std::fclose(_f);\n"
+                              "        }\n"
+                              "      }\n"
+                              "    }\n"
+                              "  }"
+                          )
+                          ch = ch.replace("REX_FUNC_PROLOGUE();", tr_cb, 1)
+                          need_watch_headers = True
+                          fc3_boot_patched.add("trace_836BF6E0")
+
+                  if need_vdswap and "__imp__VdSwap(" in ch:
+                      def repl_vdswap(m):
+                          ind, is_tail = m.group(1), bool(m.group(2))
+                          blk = (
+                              f"{ind}{{\n"
+                              f"{ind}  __imp__VdSwap(ctx, base);\n"
+                              f"{ind}  // FC3 Precision Host Frame Pacer (eliminates 170 FPS menu overheating & 1.31 GHz throttling!)\n"
+                              f"{ind}  static const int _fc3_tfps = []() {{\n"
+                              f"{ind}    const char* _e = std::getenv(\"FC3_TARGET_FPS\");\n"
+                              f"{ind}    if (!_e || !*_e) return 60;\n"
+                              f"{ind}    int _v = std::atoi(_e);\n"
+                              f"{ind}    return (_v >= 0 && _v <= 120) ? _v : 60;\n"
+                              f"{ind}  }}();\n"
+                              f"{ind}  if (_fc3_tfps > 0) {{\n"
+                              f"{ind}    using _Fc3Clk = std::chrono::steady_clock;\n"
+                              f"{ind}    static const auto _fc3_period = std::chrono::nanoseconds(1000000000LL / _fc3_tfps);\n"
+                              f"{ind}    static auto _fc3_next = _Fc3Clk::now();\n"
+                              f"{ind}    const auto _fc3_now = _Fc3Clk::now();\n"
+                              f"{ind}    if (_fc3_now < _fc3_next) {{\n"
+                              f"{ind}      const auto _fc3_rem = _fc3_next - _fc3_now;\n"
+                              f"{ind}      if (_fc3_rem > std::chrono::microseconds(600)) {{\n"
+                              f"{ind}        std::this_thread::sleep_until(_fc3_next - std::chrono::microseconds(500));\n"
+                              f"{ind}      }}\n"
+                              f"{ind}      while (_Fc3Clk::now() < _fc3_next) {{\n"
+                              f"{ind}        std::this_thread::yield();\n"
+                              f"{ind}      }}\n"
+                              f"{ind}      _fc3_next += _fc3_period;\n"
+                              f"{ind}    }} else {{\n"
+                              f"{ind}      _fc3_next = (_fc3_now - _fc3_next > _fc3_period * 2) ? (_fc3_now + _fc3_period) : (_fc3_next + _fc3_period);\n"
+                              f"{ind}    }}\n"
+                              f"{ind}  }}\n"
+                              f"{ind}}}"
+                          )
+                          return blk + (f"\n{ind}return;" if is_tail else "")
+                      ch, n_m = pat_vdswap.subn(repl_vdswap, ch)
+                      if n_m > 0:
+                          vdswap_sites += n_m
+                          need_thread_headers = True
 
                   if need_5378 and "DEFINE_REX_FUNC(sub_82385378)" in ch and "sub_82385378" not in fc3_boot_patched:
                       guard_5378 = (
@@ -1971,9 +2062,14 @@ jobs:
               f"+ 16KB host-page boundary guard on {mm_free_sites} MmFree site(s) (zero runtime rebuild!)"
           )
           audit.append(
-              f"[FC3-AUDIO-TRACE] Instrumented XAudioReg={xa_reg_sites}, XAudioUnreg={xa_unreg_sites}, "
-              f"XAudioSubmit={xa_sub_sites}, XMACreate={xma_crt_sites}"
+              f"[FC3-PACER] Armed precision FC3_TARGET_FPS host frame pacer on {vdswap_sites} VdSwap site(s)"
           )
+          audit.append(
+              f"[FC3-AUDIO-TRACE] Instrumented XAudioReg={xa_reg_sites}, XAudioUnreg={xa_unreg_sites}, "
+              f"XAudioSubmit={xa_sub_sites} (slot=idx&7), XMACreate={xma_crt_sites}, cb836BF6E0={len(xa_cb_dump)}"
+          )
+          if xa_cb_dump:
+              fc3_log.append("\n" + "\n".join(xa_cb_dump) + "\n")
           fc3_log.append(
               f"[FC3-BOOTFIX] Patches: {sorted(fc3_boot_patched)}, MmAllocEx_fixed={mm_alloc_ex_sites}, "
               f"MmFree_guarded={mm_free_sites}, XAudioReg={xa_reg_sites}, XAudioSubmit={xa_sub_sites}, XMACreate={xma_crt_sites}\n"
@@ -2318,43 +2414,35 @@ jobs:
                   NSString* existingCfg = [fm fileExistsAtPath:envPath]
                       ? [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil]
                       : nil;
-                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V12"]) {{
+                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V13"]) {{
                     if (existingCfg.length > 0) {{
                       NSString* bakPath = [docDir stringByAppendingPathComponent:@"fc3_env.bak.txt"];
                       [existingCfg writeToFile:bakPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }}
                     NSString* defCfg =
-                        @"# FC3_CFG_V12 — Far Cry 3 iOS A19 Clean 720p 60Hz Config\\n"
-                         "# При смене графических флагов кэш шейдеров очищается АВТОМАТИЧЕСКИ!\\n"
+                        @"# FC3_CFG_V13 — Far Cry 3 iOS A19 720p + 60 FPS Pacer Config\\n"
+                         "# Разрешение 720p:\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
-                         "# 60 Гц экран + снятый лимит 30 FPS (CADisplayLink держит ровно 60 Гц):\\n"
+                         "# Точный лимит 60.0 FPS на VdSwap (убирает перегрев 170 FPS в меню и троттлинг 1.31 ГГц!):\\n"
                          "FC3_LOCK_60HZ=1\\n"
                          "FC3_LATE_DRAWABLE=1\\n"
                          "FC3_UNLOCK_FPS=1\\n"
-                         "# FP32 для чистых теней и HDR Dunia 2 (FP16 даёт полосы на тенях):\\n"
+                         "FC3_TARGET_FPS=60\\n"
+                         "# FP32 для чистых теней Dunia 2:\\n"
                          "FC3_FP16_PS={def_fp16}\\n"
-                         "# Аудиодрайвер (remoteio или sdl3 — можно переключить прямо тут без пересборки):\\n"
                          "FC3_APU_DRIVER=remoteio\\n"
                          "FC3_QOS_BOOST=0\\n"
                          "FC3_GPUWAIT_YIELD=1\\n"
                          "FC3_IGNORE_NULL_CALL=1\\n"
                          "FC3_FAULT_SHIELD=1\\n"
-                         "# --- Чистые флаги XeniOS 0761cac для Dunia 2 (фикс чёрных рук БЕЗ полос на бамбуке!) ---\\n"
+                         "# --- Чистые флаги XeniOS Metal для Far Cry 3 ---\\n"
                          "--clear_memory_page_state=true\\n"
                          "--readback_resolve=true\\n"
-                         "--render_target_path=rov\\n"
                          "--depth_bias_shader_offset=false\\n"
                          "--depth_float24_convert_in_pixel_shader=false\\n"
-                         "--depth_float24_round=false\\n"
-                         "--metal_resolve_store_dontcare=true\\n"
-                         "--metal_defer_resolve_clears=true\\n"
-                         "# --- Опционально (убери # для теста): ---\\n"
-                         "# --render_target_path=performance\\n"
-                         "# --occlusion_query=fake\\n"
-                         "# --direct_host_resolve=false\\n"
-                         "# --metal_force_bc_decompress=true\\n";
+                         "--depth_float24_round=false\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                   NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
@@ -2378,24 +2466,31 @@ jobs:
                       }}
                     }}
                   }}
-                  // Автоочистка устаревшего кэша шейдеров при смене графических флагов / обновлении до v12
+                  // Рекурсивная автоочистка старого кэша шейдеров (находит реальный путь .xsh/.xpso в Documents/ и Library/Caches!)
                   NSString* logsDirSc = [docDir stringByAppendingPathComponent:@"logs"];
                   [fm createDirectoryAtPath:logsDirSc withIntermediateDirectories:YES attributes:nil error:nil];
                   const char* scFp16 = getenv("FC3_FP16_PS") ?: "0";
                   const char* scW = getenv("FC3_RES_WIDTH") ?: "1280";
                   const char* scH = getenv("FC3_RES_HEIGHT") ?: "720";
                   const char* scFlags = getenv("FC3_METAL_FLAGS") ?: "";
-                  NSString* scSig = [NSString stringWithFormat:@"v12|fp16=%s|res=%sx%s|flags=%s", scFp16, scW, scH, scFlags];
+                  NSString* scSig = [NSString stringWithFormat:@"v13|fp16=%s|res=%sx%s|flags=%s", scFp16, scW, scH, scFlags];
                   NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
                   NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
                   if (!scPrev || ![scPrev isEqualToString:scSig]) {{
-                    for (NSString* subDir in @[@"shader-store", @"cache"]) {{
-                      NSString* dirP = [docDir stringByAppendingPathComponent:subDir];
-                      NSArray<NSString*>* items = [fm contentsOfDirectoryAtPath:dirP error:nil];
-                      for (NSString* it in items) {{
-                        NSString* low = it.lowercaseString;
-                        if ([low hasSuffix:@".xsh"] || [low hasSuffix:@".xpso"] || [low hasSuffix:@".metallib"]) {{
-                          [fm removeItemAtPath:[dirP stringByAppendingPathComponent:it] error:nil];
+                    NSArray<NSString*>* caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES);
+                    NSMutableArray<NSString*>* scanRoots = [NSMutableArray arrayWithObject:docDir];
+                    if (caches.firstObject.length > 0) [scanRoots addObject:caches.firstObject];
+                    for (NSString* rootScan in scanRoots) {{
+                      NSDirectoryEnumerator<NSString*>* en = [fm enumeratorAtPath:rootScan];
+                      NSString* relP = nil;
+                      while ((relP = [en nextObject]) != nil) {{
+                        if ([relP hasPrefix:@"game_root"] || [relP hasPrefix:@"Games"]) {{
+                          [en skipDescendants];
+                          continue;
+                        }}
+                        NSString* low = relP.lowercaseString;
+                        if ([low hasSuffix:@".xsh"] || [low hasSuffix:@".xpso"] || [low hasSuffix:@".metallib"] || [low hasSuffix:@".xsc"]) {{
+                          [fm removeItemAtPath:[rootScan stringByAppendingPathComponent:relP] error:nil];
                         }}
                       }}
                     }}
@@ -3682,7 +3777,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-fc3-v3-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v3-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -3720,24 +3815,56 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           METAL_PROFILE: ${{ github.event.inputs.metal_profile }}
+          XENIOS_REV: ${{ github.event.inputs.xenios_rev }}
         run: |
           set -euo pipefail
 
-          FULL_SHA=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/xenios-jp/XeniOS/commits/0761cac" \
-            | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))")
-
-          mkdir -p deps/XeniOS
-          if [ ${#FULL_SHA} -eq 40 ]; then
-            git -C deps/XeniOS init
-            git -C deps/XeniOS remote add origin https://github.com/xenios-jp/XeniOS.git
-            git -C deps/XeniOS fetch --depth 1 origin "$FULL_SHA"
-            git -C deps/XeniOS checkout FETCH_HEAD
-          else
+          clone_xenios_sha() {
+            local target_ref="$1"
             rm -rf deps/XeniOS
-            git clone https://github.com/xenios-jp/XeniOS.git deps/XeniOS
-            git -C deps/XeniOS checkout 0761cac
+            mkdir -p deps/XeniOS
+            local full_sha
+            full_sha=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+              "https://api.github.com/repos/xenios-jp/XeniOS/commits/$target_ref" \
+              | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))" || true)
+            if [ ${#full_sha} -eq 40 ]; then
+              git -C deps/XeniOS init
+              git -C deps/XeniOS remote add origin https://github.com/xenios-jp/XeniOS.git
+              git -C deps/XeniOS fetch --depth 1 origin "$full_sha"
+              git -C deps/XeniOS checkout FETCH_HEAD
+            else
+              rm -rf deps/XeniOS
+              git clone --depth 1 https://github.com/xenios-jp/XeniOS.git deps/XeniOS
+              if [ "$target_ref" != "HEAD" ]; then
+                git -C deps/XeniOS fetch --unshallow || true
+                git -C deps/XeniOS checkout "$target_ref"
+              fi
+            fi
+          }
+
+          USED_XENIOS_REF="0761cac"
+          if [ "$XENIOS_REV" = "latest_auto" ]; then
+            echo "[XENIOS] Probing latest upstream xenios-jp/XeniOS HEAD..."
+            clone_xenios_sha "HEAD"
+            PATCH_OK=1
+            for patch in workspace/xenith/metal-driver/patches/*.patch; do
+              if ! git -C deps/XeniOS apply --check "$PWD/$patch" 2>/dev/null; then
+                echo "[XENIOS-FALLBACK] Patch $(basename "$patch") conflicts with upstream HEAD -> falling back cleanly to 0761cac" | tee -a build_logs/opt_audit.log
+                PATCH_OK=0
+                break
+              fi
+            done
+            if [ "$PATCH_OK" = "1" ]; then
+              USED_XENIOS_REF="HEAD($(git -C deps/XeniOS rev-parse --short HEAD))"
+              echo "[XENIOS-UPSTREAM] All Xenith Metal patches apply cleanly on $USED_XENIOS_REF!" | tee -a build_logs/opt_audit.log
+            else
+              clone_xenios_sha "0761cac"
+              USED_XENIOS_REF="0761cac"
+            fi
+          else
+            clone_xenios_sha "0761cac"
           fi
+          echo "[XENIOS] Building Metal driver from: $USED_XENIOS_REF" | tee -a build_logs/opt_audit.log
 
           FC3_APPLIED_PATCHES=""
           for patch in workspace/xenith/metal-driver/patches/*.patch; do
@@ -4202,7 +4329,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-fc3-v3-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v3-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}

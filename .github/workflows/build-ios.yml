@@ -2525,20 +2525,19 @@ jobs:
                   NSString* existingCfg = [fm fileExistsAtPath:envPath]
                       ? [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil]
                       : nil;
-                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V15"]) {{
+                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V16"]) {{
                     if (existingCfg.length > 0) {{
                       NSString* bakPath = [docDir stringByAppendingPathComponent:@"fc3_env.bak.txt"];
                       [existingCfg writeToFile:bakPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }}
                     NSString* defCfg =
-                        @"# FC3_CFG_V15 — Far Cry 3 iOS A19 Config\\n"
+                        @"# FC3_CFG_V16 — Far Cry 3 iOS A19 Config\\n"
                          "# Разрешение рендера (меняется без пересборки):\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
-                         "# Заливка кучи (--runtime.scribble_heap + байт FC3_SCRIBBLE_VALUE):\\n"
-                         "# Для A/B-теста отключи: FC3_SCRIBBLE_HEAP=0\\n"
-                         "FC3_SCRIBBLE_HEAP=1\\n"
+                         "# Заливка кучи (по умолчанию OFF: 0xFF на float-буферах Dunia 2 даёт лишние артефакты):\\n"
+                         "FC3_SCRIBBLE_HEAP=0\\n"
                          "FC3_SCRIBBLE_VALUE=255\\n"
                          "# Аудиодрайвер (remoteio или sdl3):\\n"
                          "FC3_APU_DRIVER=remoteio\\n"
@@ -2554,13 +2553,13 @@ jobs:
                          "FC3_GPUWAIT_YIELD=1\\n"
                          "FC3_IGNORE_NULL_CALL=1\\n"
                          "FC3_FAULT_SHIELD=1\\n"
-                         "# --- Параметры XeniOS Metal (из opt_audit.log) ---\\n"
-                         "--gpu_allow_invalid_upload_range=true\\n"
-                         "--clear_memory_page_state=true\\n"
-                         "--readback_resolve=true\\n"
-                         "--depth_bias_shader_offset=false\\n"
-                         "--depth_float24_convert_in_pixel_shader=false\\n"
-                         "--depth_float24_round=false\\n";
+                         "# --- Опциональные флаги XeniOS Metal (раскомментируй по одному для A/B-теста) ---\\n"
+                         "#--gpu_allow_invalid_upload_range=true\\n"
+                         "#--clear_memory_page_state=true\\n"
+                         "#--readback_resolve=true\\n"
+                         "#--depth_bias_shader_offset=false\\n"
+                         "#--depth_float24_convert_in_pixel_shader=false\\n"
+                         "#--depth_float24_round=false\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                   NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
@@ -2610,7 +2609,7 @@ jobs:
                   const char* scW = getenv("FC3_RES_WIDTH") ?: "1280";
                   const char* scH = getenv("FC3_RES_HEIGHT") ?: "720";
                   const char* scFlags = getenv("FC3_METAL_FLAGS") ?: "";
-                  NSString* scSig = [NSString stringWithFormat:@"v14|fp16=%s|res=%sx%s|flags=%s", scFp16, scW, scH, scFlags];
+                  NSString* scSig = [NSString stringWithFormat:@"v16|fp16=%s|res=%sx%s|flags=%s", scFp16, scW, scH, scFlags];
                   NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
                   NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
                   if (!scPrev || ![scPrev isEqualToString:scSig]) {{
@@ -2775,7 +2774,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v9-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v10-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build A19 ReXGlue 0.13.1 iOS runtime
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && steps.cache-rexglue-fc3.outputs.cache-hit != 'true' }}
@@ -3957,65 +3956,68 @@ jobs:
           if scribble_patched == 0:
               print("::warning title=Patch inactive::scribble_heap 0xCD -> Fc3ScribbleFillByte matched 0 sites")
 
-          # 4h. FC3 PROLOGUE AUDIO ROOT FIX & AUDIT (5553088C.toml: xma_decoder="old"):
-          #     Scans ReXGlue 0.13.1 APU/XMA sources, auto-switches any new/old XMA decoder flag to "old" (FC3_XMA_OLD=1),
-          #     and logs exact APU/XMA files & key decoder code into opt_audit.log for zero-guesswork verification!
-          apu_files = []
-          xma_patched = 0
-          for dp, dn, fns in os.walk(os.path.join(rex_src, "src")):
-              dn[:] = [d for d in dn if d not in (".git", "thirdparty", "out", "build")]
-              for fn in sorted(fns):
-                  if not fn.endswith((".cc", ".cpp", ".h", ".mm")):
-                      continue
-                  fp_a = os.path.join(dp, fn)
-                  arel = os.path.relpath(fp_a, rex_src)
-                  low_r = arel.lower()
-                  if any(k in low_r for k in ("apu", "audio", "xma")):
-                      apu_files.append(arel)
-                      atxt = open(fp_a, encoding="utf-8", errors="replace").read()
-                      # Auto-patch any CVar/flag selecting new vs old XMA decoder
-                      if any(k in atxt for k in ("use_new_decoder", "xma_decoder", "XmaContextNew", "XmaContextOld")):
-                          alns = atxt.splitlines()
-                          for li, ln in enumerate(alns):
-                              if any(k in ln for k in ("use_new_decoder", "xma_decoder", "XmaContextNew", "XmaContextOld")):
-                                  sdk_fc3_log.append(
-                                      f"[XMA-DEC-CTX] {arel}:L{li+1}:\n"
-                                      + "\n".join(f"  L{k+1}: {alns[k]}" for k in range(max(0, li - 3), min(len(alns), li + 8)))
-                                      + "\n"
-                                  )
-                          anew = atxt
-                          anew, nx1 = re.subn(
-                              r'(\buse_new_decoder\b[^=\n]*=\s*)true\b',
-                              r'\1false /* FC3_XMA_OLD */',
-                              anew
-                          )
-                          anew, nx2 = re.subn(
-                              r'(DEFINE_bool\s*\(\s*use_new_decoder\s*,\s*)true(\s*,)',
-                              r'\1false\2',
-                              anew
-                          )
-                          anew, nx3 = re.subn(
-                              r'(DEFINE_string\s*\(\s*xma_decoder\s*,\s*)"new"(\s*,)',
-                              r'\1"old"\2',
-                              anew
-                          )
-                          if (nx1 + nx2 + nx3) > 0 and anew != atxt:
-                              with open(fp_a, "w", encoding="utf-8") as f:
-                                  f.write(anew)
-                              xma_patched += (nx1 + nx2 + nx3)
-                              msg = f"[PATCH-SDK-FC3] {arel}: switched XMA decoder default -> old ({nx1 + nx2 + nx3} site(s))"
-                              print(msg)
-                              sdk_fc3_log.append(msg + "\n")
-          sdk_fc3_log.append(f"[APU-FILES] ({len(apu_files)} files): " + ", ".join(apu_files[:40]) + "\n")
-          sdk_fc3_log.append(f"[XMA-SUMMARY] Auto-patched XMA old-decoder sites: {xma_patched}\n")
-          if xma_patched == 0:
-              print("::warning title=Patch inactive::XMA old-decoder patch matched 0 sites")
-          # Dump compact excerpts of XMA decoder / audio_system / xboxkrnl_audio into opt_audit.log
-          for arel in apu_files:
-              low_b = os.path.basename(arel).lower()
-              if low_b.endswith((".cpp", ".cc")) and any(k in low_b for k in ("xma_decoder", "xma_context", "audio_system", "xboxkrnl_audio")):
-                  atxt = open(os.path.join(rex_src, arel), encoding="utf-8", errors="replace").read()
-                  sdk_fc3_log.append(f"\n=== [REX-APU-SRC] {arel} ({len(atxt)} bytes) ===\n{atxt[:3500]}\n")
+          # 4h. FC3 PROLOGUE AUDIO DEADLOCK ROOT FIX (proven by fc3_faults_2.log + apu_src.txt):
+          #     1) src/apu/audio_system.cpp::mix_period: on `if (slot.queue.empty())`, call `slot.on_frame_played()`
+          #        BEFORE `continue;`! Previously, if a newly registered or reused client burned its 8 initial
+          #        semaphore credits before submitting (e.g. during RegisterClient -> *driver_ptr race or Bink init),
+          #        queue stayed empty AND semaphore stayed 0 forever (940 underruns / 5s for the entire prologue!).
+          #     2) src/kernel/apu.cpp::RegisterClient: populate `*free` and drain any stale semaphore credits BEFORE
+          #        calling `semaphore->Release(queued_frames_)` so Release never fails and WorkerMain sees valid state.
+          asys_patched = False
+          asys_path = os.path.join(rex_src, "src/apu/audio_system.cpp")
+          if os.path.isfile(asys_path):
+              astxt = open(asys_path, encoding="utf-8", errors="replace").read()
+              pat_asys = re.compile(
+                  r'([ \t]*if\s*\(\s*slot\.queue\.empty\(\)\s*\)\s*\{\s*\n'
+                  r'[ \t]*s\.underruns\.fetch_add\(1\);\s*\n'
+                  r'[ \t]*s\.pad\s*=\s*true;\s*\n)'
+                  r'([ \t]*continue;\s*\n[ \t]*\})'
+              )
+              asnew, n_as = pat_asys.subn(
+                  r'\1          if (slot.on_frame_played) {\n'
+                  r'            slot.on_frame_played();  // FC3: keep audio worker semaphore alive on underrun\n'
+                  r'          }\n\2',
+                  astxt,
+                  count=1
+              )
+              if n_as == 1 and asnew != astxt:
+                  with open(asys_path, "w", encoding="utf-8") as f:
+                      f.write(asnew)
+                  asys_patched = True
+                  msg = "[PATCH-SDK-FC3] src/apu/audio_system.cpp: pumped slot.on_frame_played() on underrun (eliminates 0-credit prologue audio deadlock!)"
+                  print(msg)
+                  sdk_fc3_log.append(msg + "\n")
+          if not asys_patched:
+              print("::warning title=Patch inactive::audio_system.cpp underrun semaphore pump matched 0 sites")
+
+          apu_reg_patched = False
+          apu_cpp_path = os.path.join(rex_src, "src/kernel/apu.cpp")
+          if os.path.isfile(apu_cpp_path):
+              aptxt = open(apu_cpp_path, encoding="utf-8", errors="replace").read()
+              pat_apu_reg = re.compile(
+                  r'([ \t]*)(semaphore->Release\(static_cast<i32>\(queued_frames_\),\s*nullptr\);\s*\n)'
+                  r'([ \t]*const u32 ptr = StateOf\(runtime_\)\.GetAddressSpace\(\)->SystemHeapAlloc\(0x4\);\s*\n'
+                  r'[ \t]*\*StateOf\(runtime_\)\.GetAddressSpace\(\)->TranslateVirtual<be_u32\*>\(ptr\) = callback_arg;\s*\n'
+                  r'[ \t]*\*free = \{\*stream, callback, callback_arg, ptr, true\};\s*\n)'
+              )
+              apnew, n_ap = pat_apu_reg.subn(
+                  r'\3\1while (platform::Wait(semaphore, false, std::chrono::milliseconds(0)) ==\n'
+                  r'\1       platform::WaitResult::kSuccess) {}\n'
+                  r'\1\2',
+                  aptxt,
+                  count=1
+              )
+              if n_ap == 1 and apnew != aptxt:
+                  with open(apu_cpp_path, "w", encoding="utf-8") as f:
+                      f.write(apnew)
+                  apu_reg_patched = True
+                  msg = "[PATCH-SDK-FC3] src/kernel/apu.cpp: drained stale credits & populated *free BEFORE semaphore->Release(queued_frames_)"
+                  print(msg)
+                  sdk_fc3_log.append(msg + "\n")
+          if not apu_reg_patched:
+              print("::warning title=Patch inactive::apu.cpp RegisterClient ordering/drain patch matched 0 sites")
+
+          assert asys_patched and apu_reg_patched, f"FATAL: FC3 audio deadlock fixes not applied (asys={asys_patched}, apu_reg={apu_reg_patched})!"
 
           assert shield_patched, "FATAL: FC3_FAULT_SHIELD was NOT injected into src/base/crash_posix.cpp::ReporterSignalHandler!"
 
@@ -4077,7 +4079,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v9-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v10-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Restore cached A19 XeniOS Metal driver for Far Cry 3
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}

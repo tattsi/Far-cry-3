@@ -12,9 +12,9 @@ on:
           - full_ipa
           - audit_only_1min
       recomp_opt:
-        description: "Уровень оптимизации C++ Far Cry 3 (O1 — быстрая отладка старта + ccache, O2 — финал на максимум FPS)"
+        description: "Уровень оптимизации C++ Far Cry 3 (O2 — максимум FPS с готовым ccache, O1 — отладка)"
         required: true
-        default: "O1"
+        default: "O2"
         type: choice
         options:
           - O1
@@ -1338,9 +1338,17 @@ jobs:
           fc3_boot_patched = set()
           mm_alloc_ex_sites = 0
           mm_free_sites = 0
+          xa_reg_sites = 0
+          xa_unreg_sites = 0
+          xa_sub_sites = 0
+          xma_crt_sites = 0
 
           pat_mm_ex = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmAllocatePhysicalMemoryEx\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
           pat_mm_fr = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmFreePhysicalMemory\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
+          pat_xa_reg = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__XAudioRegisterRenderDriverClient\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
+          pat_xa_unreg = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__XAudioUnregisterRenderDriverClient\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
+          pat_xa_sub = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__XAudioSubmitRenderDriverFrame\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
+          pat_xma_crt = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__XMACreateContext\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
 
           for cf in recomp_cpps:
               ctxt = open(cf, encoding="utf-8", errors="replace").read()
@@ -1351,7 +1359,13 @@ jobs:
               need_tr_4180 = "DEFINE_REX_FUNC(sub_83304180)" in ctxt
               need_mm_ex = "__imp__MmAllocatePhysicalMemoryEx(" in ctxt
               need_mm_fr = "__imp__MmFreePhysicalMemory(" in ctxt
-              if not (need_ce50 or need_5378 or need_b790 or need_7888 or need_tr_4180 or need_mm_ex or need_mm_fr):
+              need_xa = (
+                  "__imp__XAudioRegisterRenderDriverClient(" in ctxt
+                  or "__imp__XAudioUnregisterRenderDriverClient(" in ctxt
+                  or "__imp__XAudioSubmitRenderDriverFrame(" in ctxt
+                  or "__imp__XMACreateContext(" in ctxt
+              )
+              if not (need_ce50 or need_5378 or need_b790 or need_7888 or need_tr_4180 or need_mm_ex or need_mm_fr or need_xa):
                   continue
 
               chunks = split_top_level_chunks(ctxt)
@@ -1690,6 +1704,130 @@ jobs:
                           mm_free_sites += n_m
                           need_mman_headers = True
 
+                  if need_xa and "__imp__XAudioRegisterRenderDriverClient(" in ch:
+                      def repl_xa_reg(m):
+                          ind, is_tail = m.group(1), bool(m.group(2))
+                          blk = (
+                              f"{ind}{{\n"
+                              f"{ind}  const u32 _info = ctx.r3.u32, _outp = ctx.r4.u32, _lr = static_cast<u32>(ctx.lr);\n"
+                              f"{ind}  const u32 _cb = (_info >= 0x40000000u) ? REX_LOAD_U32(_info) : 0u;\n"
+                              f"{ind}  const u32 _arg = (_info >= 0x40000000u) ? REX_LOAD_U32(_info + 4) : 0u;\n"
+                              f"{ind}  __imp__XAudioRegisterRenderDriverClient(ctx, base);\n"
+                              f"{ind}  const u32 _ret = ctx.r3.u32;\n"
+                              f"{ind}  const u32 _idx = (_outp >= 0x40000000u) ? REX_LOAD_U32(_outp) : 0xFFFFFFFFu;\n"
+                              f"{ind}  static std::atomic<uint32_t> _fc3_xar_n{{0}};\n"
+                              f"{ind}  const uint32_t _n = _fc3_xar_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                              f"{ind}  if (_n <= 16u) {{\n"
+                              f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
+                              f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
+                              f"{ind}        std::fprintf(_f, \"[FC3-AUDIO RegClient #%u] lr=0x%08X cb=0x%08X arg=0x%08X -> ret=0x%08X idx=%u\\n\",\n"
+                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr),\n"
+                              f"{ind}                     static_cast<unsigned>(_cb), static_cast<unsigned>(_arg),\n"
+                              f"{ind}                     static_cast<unsigned>(_ret), static_cast<unsigned>(_idx));\n"
+                              f"{ind}        std::fclose(_f);\n"
+                              f"{ind}      }}\n"
+                              f"{ind}    }}\n"
+                              f"{ind}  }}\n"
+                              f"{ind}}}"
+                          )
+                          return blk + (f"\n{ind}return;" if is_tail else "")
+                      ch, n_m = pat_xa_reg.subn(repl_xa_reg, ch)
+                      if n_m > 0:
+                          xa_reg_sites += n_m
+                          need_watch_headers = True
+
+                  if need_xa and "__imp__XAudioUnregisterRenderDriverClient(" in ch:
+                      def repl_xa_unreg(m):
+                          ind, is_tail = m.group(1), bool(m.group(2))
+                          blk = (
+                              f"{ind}{{\n"
+                              f"{ind}  const u32 _idx = ctx.r3.u32, _lr = static_cast<u32>(ctx.lr);\n"
+                              f"{ind}  __imp__XAudioUnregisterRenderDriverClient(ctx, base);\n"
+                              f"{ind}  static std::atomic<uint32_t> _fc3_xau_n{{0}};\n"
+                              f"{ind}  const uint32_t _n = _fc3_xau_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                              f"{ind}  if (_n <= 16u) {{\n"
+                              f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
+                              f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
+                              f"{ind}        std::fprintf(_f, \"[FC3-AUDIO UnregClient #%u] lr=0x%08X idx=%u -> ret=0x%08X\\n\",\n"
+                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr),\n"
+                              f"{ind}                     static_cast<unsigned>(_idx), static_cast<unsigned>(ctx.r3.u32));\n"
+                              f"{ind}        std::fclose(_f);\n"
+                              f"{ind}      }}\n"
+                              f"{ind}    }}\n"
+                              f"{ind}  }}\n"
+                              f"{ind}}}"
+                          )
+                          return blk + (f"\n{ind}return;" if is_tail else "")
+                      ch, n_m = pat_xa_unreg.subn(repl_xa_unreg, ch)
+                      if n_m > 0:
+                          xa_unreg_sites += n_m
+                          need_watch_headers = True
+
+                  if need_xa and "__imp__XAudioSubmitRenderDriverFrame(" in ch:
+                      def repl_xa_sub(m):
+                          ind, is_tail = m.group(1), bool(m.group(2))
+                          blk = (
+                              f"{ind}{{\n"
+                              f"{ind}  const u32 _idx = ctx.r3.u32, _buf = ctx.r4.u32, _lr = static_cast<u32>(ctx.lr);\n"
+                              f"{ind}  __imp__XAudioSubmitRenderDriverFrame(ctx, base);\n"
+                              f"{ind}  const u32 _ret = ctx.r3.u32;\n"
+                              f"{ind}  static std::atomic<uint32_t> _fc3_xas_c[8] = {{}};\n"
+                              f"{ind}  static std::atomic<uint32_t> _fc3_xas_err{{0}};\n"
+                              f"{ind}  const uint32_t _slot = (_idx < 8u) ? _idx : 7u;\n"
+                              f"{ind}  const uint32_t _cn = _fc3_xas_c[_slot].fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                              f"{ind}  const bool _is_err = (_ret != 0u && _fc3_xas_err.fetch_add(1, std::memory_order_relaxed) < 8u);\n"
+                              f"{ind}  if (_cn <= 2u || _cn == 200u || _is_err) {{\n"
+                              f"{ind}    u32 _nz = 0u;\n"
+                              f"{ind}    if (_buf >= 0x40000000u && _buf < 0xFFF00000u) {{\n"
+                              f"{ind}      for (u32 _k = 0u; _k < 64u; _k += 4u) {{ if (REX_LOAD_U32(_buf + _k) != 0u) ++_nz; }}\n"
+                              f"{ind}    }}\n"
+                              f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
+                              f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
+                              f"{ind}        std::fprintf(_f, \"[FC3-AUDIO Submit idx=%u #%u] lr=0x%08X buf=0x%08X nz=%u/16 -> ret=0x%08X\\n\",\n"
+                              f"{ind}                     static_cast<unsigned>(_idx), static_cast<unsigned>(_cn),\n"
+                              f"{ind}                     static_cast<unsigned>(_lr), static_cast<unsigned>(_buf),\n"
+                              f"{ind}                     static_cast<unsigned>(_nz), static_cast<unsigned>(_ret));\n"
+                              f"{ind}        std::fclose(_f);\n"
+                              f"{ind}      }}\n"
+                              f"{ind}    }}\n"
+                              f"{ind}  }}\n"
+                              f"{ind}}}"
+                          )
+                          return blk + (f"\n{ind}return;" if is_tail else "")
+                      ch, n_m = pat_xa_sub.subn(repl_xa_sub, ch)
+                      if n_m > 0:
+                          xa_sub_sites += n_m
+                          need_watch_headers = True
+
+                  if need_xa and "__imp__XMACreateContext(" in ch:
+                      def repl_xma_crt(m):
+                          ind, is_tail = m.group(1), bool(m.group(2))
+                          blk = (
+                              f"{ind}{{\n"
+                              f"{ind}  const u32 _outp = ctx.r3.u32, _lr = static_cast<u32>(ctx.lr);\n"
+                              f"{ind}  __imp__XMACreateContext(ctx, base);\n"
+                              f"{ind}  const u32 _ret = ctx.r3.u32;\n"
+                              f"{ind}  const u32 _cid = (_outp >= 0x40000000u) ? REX_LOAD_U32(_outp) : 0u;\n"
+                              f"{ind}  static std::atomic<uint32_t> _fc3_xma_n{{0}};\n"
+                              f"{ind}  const uint32_t _n = _fc3_xma_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                              f"{ind}  if (_n <= 8u || _ret != 0u) {{\n"
+                              f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
+                              f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
+                              f"{ind}        std::fprintf(_f, \"[FC3-XMA Create #%u] lr=0x%08X -> ret=0x%08X ctx_ptr=0x%08X\\n\",\n"
+                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr),\n"
+                              f"{ind}                     static_cast<unsigned>(_ret), static_cast<unsigned>(_cid));\n"
+                              f"{ind}        std::fclose(_f);\n"
+                              f"{ind}      }}\n"
+                              f"{ind}    }}\n"
+                              f"{ind}  }}\n"
+                              f"{ind}}}"
+                          )
+                          return blk + (f"\n{ind}return;" if is_tail else "")
+                      ch, n_m = pat_xma_crt.subn(repl_xma_crt, ch)
+                      if n_m > 0:
+                          xma_crt_sites += n_m
+                          need_watch_headers = True
+
                   if need_5378 and "DEFINE_REX_FUNC(sub_82385378)" in ch and "sub_82385378" not in fc3_boot_patched:
                       guard_5378 = (
                           "REX_FUNC_PROLOGUE();\n"
@@ -1832,42 +1970,37 @@ jobs:
               f"[FC3-MM-FIX] Applied 4KB PhysicalHeap +0x1000 AllocRange root fix on {mm_alloc_ex_sites} MmAllocEx site(s) "
               f"+ 16KB host-page boundary guard on {mm_free_sites} MmFree site(s) (zero runtime rebuild!)"
           )
-          fc3_log.append(f"[FC3-BOOTFIX] Patches: {sorted(fc3_boot_patched)}, MmAllocEx_fixed={mm_alloc_ex_sites}, MmFree_guarded={mm_free_sites}\n")
-
-          # 4d. Нулевой по времени инспектор (в build_logs/fc3_audit.log) для точного фикса 60 FPS и звука в прологе:
-          #     1) Дамп ios-app/remoteio.mm и части main.mm (где настраивается аудиодрайвер remoteio/sdl3)
-          #     2) Все точки вызова __imp__VdSwap / VdSetVerticalBlankInterruptCallback / XAudioRegisterRenderDriverClient
-          for _rel_ios, _lim in (("ios-app/remoteio.mm", 9000), ("ios-app/main.mm", 6000)):
-              _fp_ios = os.path.join(fc3_dir, _rel_ios)
-              if os.path.isfile(_fp_ios):
-                  _itxt = open(_fp_ios, encoding="utf-8", errors="replace").read()
-                  fc3_log.append(f"\n=== [FC3-INSPECT-IOS] {_rel_ios} ({len(_itxt)} bytes) ===\n{_itxt[:_lim]}\n")
-
-          _probe_syms = (
-              "__imp__VdSwap(",
-              "__imp__VdSetVerticalBlankInterruptCallback(",
-              "__imp__XAudioRegisterRenderDriverClient(",
-              "__imp__XMACreateContext(",
+          audit.append(
+              f"[FC3-AUDIO-TRACE] Instrumented XAudioReg={xa_reg_sites}, XAudioUnreg={xa_unreg_sites}, "
+              f"XAudioSubmit={xa_sub_sites}, XMACreate={xma_crt_sites}"
           )
-          _probe_hits = {s: [] for s in _probe_syms}
-          for cf in recomp_cpps:
-              ctxt = open(cf, encoding="utf-8", errors="ignore").read()
-              matched_s = [s for s in _probe_syms if s in ctxt and len(_probe_hits[s]) < 4]
-              if not matched_s:
-                  continue
-              bn = os.path.basename(cf)
-              for ch in split_top_level_chunks(ctxt):
-                  for s in matched_s:
-                      if s in ch and len(_probe_hits[s]) < 4:
-                          m_fn = re.search(r'DEFINE_REX_FUNC\((sub_[0-9A-Fa-f]{8})\)', ch)
-                          fn_nm = m_fn.group(1) if m_fn else "unknown"
-                          pos_s = ch.find(s)
-                          win_s = ch[max(0, pos_s - 1200):pos_s + 800]
-                          _probe_hits[s].append((fn_nm, bn, len(ch), win_s))
-          for s, items in _probe_hits.items():
-              fc3_log.append(f"\n=== [FC3-PROBE {s[:-1]}] ({len(items)} site(s)) ===\n")
-              for fn_nm, bn, clen, win_s in items:
-                  fc3_log.append(f"--- {fn_nm} ({bn}, {clen} bytes) ---\n{win_s}\n")
+          fc3_log.append(
+              f"[FC3-BOOTFIX] Patches: {sorted(fc3_boot_patched)}, MmAllocEx_fixed={mm_alloc_ex_sites}, "
+              f"MmFree_guarded={mm_free_sites}, XAudioReg={xa_reg_sites}, XAudioSubmit={xa_sub_sites}, XMACreate={xma_crt_sites}\n"
+          )
+
+          # 4d. Компактный аудит аудиосистемы ReXGlue 0.13.1 (src/apu + xboxkrnl_audio) для точного разбора звука в прологе:
+          _apu_probe = "workspace/rexglue-0131-apu"
+          if not os.path.isdir(_apu_probe):
+              subprocess.run(
+                  ["git", "clone", "--branch", "v0.13.1", "--depth", "1", "--filter=blob:none", "--sparse",
+                   "https://github.com/rexglue/rexglue-sdk.git", _apu_probe],
+                  capture_output=True, text=True
+              )
+              if os.path.isdir(_apu_probe):
+                  subprocess.run(
+                      ["git", "-C", _apu_probe, "sparse-checkout", "set",
+                       "src/apu", "src/kernel/xboxkrnl/xboxkrnl_audio.cpp", "src/kernel/xboxkrnl/xboxkrnl_audio_xma.cpp"],
+                      capture_output=True, text=True
+                  )
+          if os.path.isdir(_apu_probe):
+              for _dp, _, _fns in os.walk(_apu_probe):
+                  for _fn in sorted(_fns):
+                      if _fn.endswith((".cpp", ".cc", ".h")) and any(k in _fn.lower() for k in ("audio_system", "xma_decoder", "xboxkrnl_audio")):
+                          _fp = os.path.join(_dp, _fn)
+                          _rel = os.path.relpath(_fp, _apu_probe)
+                          _txt = open(_fp, encoding="utf-8", errors="replace").read()
+                          fc3_log.append(f"\n=== [REX-APU] {_rel} ({len(_txt)} bytes) ===\n{_txt[:7000]}\n")
 
           # 5. Создаём чистый game_fixes.cpp специально для Far Cry 3 (БЕЗ адресов Росомахи!)
           gf_lines = []
@@ -1963,6 +2096,16 @@ jobs:
           with open(gs_path, "w", encoding="utf-8") as f:
               f.write(gs_txt)
           audit.append("[PATCH] Patched game_settings.mm (removed Game Speed cheat)")
+
+          # 6b. Патчим ios-app/remoteio.mm: увеличиваем kTargetFrames 1536 -> 2048 (ровно 2 полных iOS-буфера по 1024 фрейма)
+          rio_path = os.path.join(fc3_dir, "ios-app/remoteio.mm")
+          if os.path.isfile(rio_path):
+              rio_txt = open(rio_path, encoding="utf-8").read()
+              if "constexpr u32 kTargetFrames = 1536;" in rio_txt:
+                  rio_txt = rio_txt.replace("constexpr u32 kTargetFrames = 1536;", "constexpr u32 kTargetFrames = 2048;", 1)
+                  with open(rio_path, "w", encoding="utf-8") as f:
+                      f.write(rio_txt)
+                  audit.append("[PATCH] Patched remoteio.mm (kTargetFrames 1536 -> 2048 for clean 1024-frame iOS audio bursts)")
 
           # 7. Патчим guest_hooks.mm: LiveContainer dladdr()
           gh_path = os.path.join(fc3_dir, "ios-app/guest_hooks.mm")
@@ -2172,41 +2315,46 @@ jobs:
                 if (docDir.length > 0) {{
                   NSString* envPath = [docDir stringByAppendingPathComponent:@"fc3_env.txt"];
                   NSFileManager* fm = NSFileManager.defaultManager;
-                  if (![fm fileExistsAtPath:envPath]) {{
+                  NSString* existingCfg = [fm fileExistsAtPath:envPath]
+                      ? [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil]
+                      : nil;
+                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V12"]) {{
+                    if (existingCfg.length > 0) {{
+                      NSString* bakPath = [docDir stringByAppendingPathComponent:@"fc3_env.bak.txt"];
+                      [existingCfg writeToFile:bakPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    }}
                     NSString* defCfg =
-                        @"# Far Cry 3 iOS A19 ULTRA-MAX Config (как ios_env.txt в Naruto — меняй в Файлах и перезапускай)\\n"
-                         "# --- Разрешение рендера (главный буст FPS на A19 GPU!) ---\\n"
-                         "# 960x544 (HIDEF=1) = -43% пикселей | 640x480 (HIDEF=0) = -67% пикселей (МАКС FPS) | 1280x720 = сток\\n"
+                        @"# FC3_CFG_V12 — Far Cry 3 iOS A19 Clean 720p 60Hz Config\\n"
+                         "# При смене графических флагов кэш шейдеров очищается АВТОМАТИЧЕСКИ!\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
-                         "# FC3_LOCK_60HZ: 1 = жёсткий 60 Гц CADisplayLink без скачков ProMotion 48-120 Гц\\n"
+                         "# 60 Гц экран + снятый лимит 30 FPS (CADisplayLink держит ровно 60 Гц):\\n"
                          "FC3_LOCK_60HZ=1\\n"
-                         "# FC3_LATE_DRAWABLE: 1 = presentsWithTransaction=NO + triple buffering (3 drawable)\\n"
                          "FC3_LATE_DRAWABLE=1\\n"
-                         "# FC3_FP16_PS: 1 = FP16 (RelaxedPrecision) в пиксельных шейдерах Dunia (поставь 0 если есть артефакты!)\\n"
+                         "FC3_UNLOCK_FPS=1\\n"
+                         "# FP32 для чистых теней и HDR Dunia 2 (FP16 даёт полосы на тенях):\\n"
                          "FC3_FP16_PS={def_fp16}\\n"
-                         "# FC3_QOS_BOOST: 0 = не забивать 2 P-ядра (держит 3.5-3.8 ГГц без задержек планировщика)\\n"
+                         "# Аудиодрайвер (remoteio или sdl3 — можно переключить прямо тут без пересборки):\\n"
+                         "FC3_APU_DRIVER=remoteio\\n"
                          "FC3_QOS_BOOST=0\\n"
-                         "# FC3_UNLOCK_FPS: 0 = стабильный лок 60 FPS (без перегрева 250+ FPS в меню и гонок потоков!)\\n"
-                         "FC3_UNLOCK_FPS=0\\n"
-                         "# FC3_GPUWAIT_YIELD: 1 = экономить P-ядро в D3D_GpuWaitStep\\n"
                          "FC3_GPUWAIT_YIELD=1\\n"
-                         "# FC3_IGNORE_NULL_CALL: 1 = не падать на NULL-колбэках (0x00000000) в меню, логировать lr и идти дальше\\n"
                          "FC3_IGNORE_NULL_CALL=1\\n"
-                         "# FC3_IGNORE_ALL_BAD_CALLS: 1 = обходить любые нераспознанные вызовы на лету БЕЗ пересборки (по умолч. 0)\\n"
-                         "# FC3_IGNORE_ALL_BAD_CALLS=1\\n"
-                         "# FC3_FAULT_SHIELD: 1 = перехватывать и выживать при битых гостевых чтениях/записях (пишет ВСЁ в logs/fc3_faults.log за 1 прогон!)\\n"
                          "FC3_FAULT_SHIELD=1\\n"
-                         "# --- Тюнинг XeniOS Metal на лету (убери # перед флагом и перезапусти игру) ---\\n"
-                         "# Включить Apple MetalFX апскейлер (резче на 480p/544p, +1-2 мс GPU):\\n"
-                         "# --metal_presenter_use_metalfx=true\\n"
-                         "# Если на острове Dunia появятся артефакты текстур/гаммы — раскомментируй нужное:\\n"
-                         "# --execute_unclipped_draw_vs_on_cpu=true\\n"
-                         "# --metal_gamma_fetch_blend=true\\n"
-                         "# --metal_rt16_fetch_blend=true\\n"
-                         "# --non_seamless_cube_map=true\\n"
-                         "# --occlusion_query=fake\\n";
+                         "# --- Чистые флаги XeniOS 0761cac для Dunia 2 (фикс чёрных рук БЕЗ полос на бамбуке!) ---\\n"
+                         "--clear_memory_page_state=true\\n"
+                         "--readback_resolve=true\\n"
+                         "--render_target_path=rov\\n"
+                         "--depth_bias_shader_offset=false\\n"
+                         "--depth_float24_convert_in_pixel_shader=false\\n"
+                         "--depth_float24_round=false\\n"
+                         "--metal_resolve_store_dontcare=true\\n"
+                         "--metal_defer_resolve_clears=true\\n"
+                         "# --- Опционально (убери # для теста): ---\\n"
+                         "# --render_target_path=performance\\n"
+                         "# --occlusion_query=fake\\n"
+                         "# --direct_host_resolve=false\\n"
+                         "# --metal_force_bc_decompress=true\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                   NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
@@ -2229,6 +2377,29 @@ jobs:
                         setenv(key.UTF8String, val.UTF8String, 1);
                       }}
                     }}
+                  }}
+                  // Автоочистка устаревшего кэша шейдеров при смене графических флагов / обновлении до v12
+                  NSString* logsDirSc = [docDir stringByAppendingPathComponent:@"logs"];
+                  [fm createDirectoryAtPath:logsDirSc withIntermediateDirectories:YES attributes:nil error:nil];
+                  const char* scFp16 = getenv("FC3_FP16_PS") ?: "0";
+                  const char* scW = getenv("FC3_RES_WIDTH") ?: "1280";
+                  const char* scH = getenv("FC3_RES_HEIGHT") ?: "720";
+                  const char* scFlags = getenv("FC3_METAL_FLAGS") ?: "";
+                  NSString* scSig = [NSString stringWithFormat:@"v12|fp16=%s|res=%sx%s|flags=%s", scFp16, scW, scH, scFlags];
+                  NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
+                  NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
+                  if (!scPrev || ![scPrev isEqualToString:scSig]) {{
+                    for (NSString* subDir in @[@"shader-store", @"cache"]) {{
+                      NSString* dirP = [docDir stringByAppendingPathComponent:subDir];
+                      NSArray<NSString*>* items = [fm contentsOfDirectoryAtPath:dirP error:nil];
+                      for (NSString* it in items) {{
+                        NSString* low = it.lowercaseString;
+                        if ([low hasSuffix:@".xsh"] || [low hasSuffix:@".xpso"] || [low hasSuffix:@".metallib"]) {{
+                          [fm removeItemAtPath:[dirP stringByAppendingPathComponent:it] error:nil];
+                        }}
+                      }}
+                    }}
+                    [scSig writeToFile:scFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                 }}
 
@@ -2301,6 +2472,10 @@ jobs:
           w_main = w_main.replace(
               '"--title.game_root=" + root + "/X-Men Origins - Wolverine.iso",',
               '"--title.game_root=" + ResolveFc3GameRoot(root),'
+          )
+          w_main = w_main.replace(
+              '"--apu.driver=remoteio",',
+              'std::string("--apu.driver=") + ((std::getenv("FC3_APU_DRIVER") && std::getenv("FC3_APU_DRIVER")[0]) ? std::getenv("FC3_APU_DRIVER") : "remoteio"),'
           )
           with open(w_main_path, "w", encoding="utf-8") as f:
               f.write(w_main)

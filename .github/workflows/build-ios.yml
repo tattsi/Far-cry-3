@@ -28,6 +28,14 @@ on:
           - 960x544
           - 640x480
           - 1280x720
+      target_fps:
+        description: "Целевой лимит FPS в Documents/fc3_env.txt (30 — стабильный фреймпейсинг, 60 — разлок)"
+        required: true
+        default: "30"
+        type: choice
+        options:
+          - "30"
+          - "60"
       metal_profile:
         description: "Профиль XeniOS Metal (safe — чистый XeniOS без урезанных CVAR/CAS; ultra — максимум FPS + FP16)"
         required: true
@@ -142,6 +150,15 @@ jobs:
 
           wait "$PID_X" "$PID_W"
           wait "$PID_N" || true
+
+          for repo_dir in workspace/xenith workspace/ios-shell-donor workspace/fcry3-nx; do
+            if [ -d "$repo_dir/.git" ]; then
+              sha=$(git -C "$repo_dir" rev-parse --short=12 HEAD 2>/dev/null || echo "unknown")
+            else
+              sha="missing"
+            fi
+            echo "[UPSTREAM] $repo_dir @ $sha" | tee -a build_logs/opt_audit.log
+          done
 
       - name: Locate or fetch Far Cry 3 default.xex & Title Update 5
         env:
@@ -419,6 +436,7 @@ jobs:
       - name: Run ReXGlue 0.13.1 codegen for Far Cry 3 & assemble standalone iOS app (A19 ULTRA-MAX + LiveContainer)
         env:
           RES_PRESET: ${{ github.event.inputs.res_preset }}
+          TARGET_FPS: ${{ github.event.inputs.target_fps }}
           METAL_PROFILE: ${{ github.event.inputs.metal_profile }}
           BUILD_MODE: ${{ github.event.inputs.build_mode }}
           CODEGEN_CACHE_HIT: ${{ steps.cache-fc3-codegen.outputs.cache-hit }}
@@ -435,6 +453,9 @@ jobs:
           x_dir = "workspace/xenith"
 
           res_preset = os.environ.get("RES_PRESET", "960x544")
+          def_fps = os.environ.get("TARGET_FPS", "30")
+          if def_fps not in ("30", "60"):
+              def_fps = "30"
           metal_profile = os.environ.get("METAL_PROFILE", "ultra")
           def_fp16 = "1" if metal_profile == "ultra" else "0"
           if res_preset == "640x480":
@@ -1728,19 +1749,7 @@ jobs:
                               f"{ind}  __imp__XAudioRegisterRenderDriverClient(ctx, base);\n"
                               f"{ind}  const u32 _ret = ctx.r3.u32;\n"
                               f"{ind}  const u32 _idx = (_outp >= 0x40000000u) ? REX_LOAD_U32(_outp) : 0xFFFFFFFFu;\n"
-                              f"{ind}  static std::atomic<uint32_t> _fc3_xar_n{{0}};\n"
-                              f"{ind}  const uint32_t _n = _fc3_xar_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                              f"{ind}  if (_n <= 16u) {{\n"
-                              f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
-                              f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
-                              f"{ind}        std::fprintf(_f, \"[FC3-AUDIO RegClient #%u] lr=0x%08X cb=0x%08X arg=0x%08X -> ret=0x%08X idx=%u\\n\",\n"
-                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr),\n"
-                              f"{ind}                     static_cast<unsigned>(_cb), static_cast<unsigned>(_arg),\n"
-                              f"{ind}                     static_cast<unsigned>(_ret), static_cast<unsigned>(_idx));\n"
-                              f"{ind}        std::fclose(_f);\n"
-                              f"{ind}      }}\n"
-                              f"{ind}    }}\n"
-                              f"{ind}  }}\n"
+                              f"{ind}  Fc3AudioOnReg(_idx, _cb, _arg, _lr, _ret);\n"
                               f"{ind}}}"
                           )
                           return blk + (f"\n{ind}return;" if is_tail else "")
@@ -1756,18 +1765,7 @@ jobs:
                               f"{ind}{{\n"
                               f"{ind}  const u32 _idx = ctx.r3.u32, _lr = static_cast<u32>(ctx.lr);\n"
                               f"{ind}  __imp__XAudioUnregisterRenderDriverClient(ctx, base);\n"
-                              f"{ind}  static std::atomic<uint32_t> _fc3_xau_n{{0}};\n"
-                              f"{ind}  const uint32_t _n = _fc3_xau_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                              f"{ind}  if (_n <= 16u) {{\n"
-                              f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
-                              f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
-                              f"{ind}        std::fprintf(_f, \"[FC3-AUDIO UnregClient #%u] lr=0x%08X idx=%u -> ret=0x%08X\\n\",\n"
-                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr),\n"
-                              f"{ind}                     static_cast<unsigned>(_idx), static_cast<unsigned>(ctx.r3.u32));\n"
-                              f"{ind}        std::fclose(_f);\n"
-                              f"{ind}      }}\n"
-                              f"{ind}    }}\n"
-                              f"{ind}  }}\n"
+                              f"{ind}  Fc3AudioOnUnreg(_idx, _lr, ctx.r3.u32);\n"
                               f"{ind}}}"
                           )
                           return blk + (f"\n{ind}return;" if is_tail else "")
@@ -1782,28 +1780,12 @@ jobs:
                           blk = (
                               f"{ind}{{\n"
                               f"{ind}  const u32 _idx = ctx.r3.u32, _buf = ctx.r4.u32, _lr = static_cast<u32>(ctx.lr);\n"
-                              f"{ind}  __imp__XAudioSubmitRenderDriverFrame(ctx, base);\n"
-                              f"{ind}  const u32 _ret = ctx.r3.u32;\n"
-                              f"{ind}  static std::atomic<uint32_t> _fc3_xas_c[8] = {{}};\n"
-                              f"{ind}  static std::atomic<uint32_t> _fc3_xas_err{{0}};\n"
-                              f"{ind}  const uint32_t _slot = (_idx & 7u);\n"
-                              f"{ind}  const uint32_t _cn = _fc3_xas_c[_slot].fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                              f"{ind}  const bool _is_err = (_ret != 0u && _fc3_xas_err.fetch_add(1, std::memory_order_relaxed) < 8u);\n"
-                              f"{ind}  if (_cn <= 2u || _cn == 200u || _is_err) {{\n"
-                              f"{ind}    u32 _nz = 0u;\n"
-                              f"{ind}    if (_buf >= 0x40000000u && _buf < 0xFFF00000u) {{\n"
-                              f"{ind}      for (u32 _k = 0u; _k < 64u; _k += 4u) {{ if (REX_LOAD_U32(_buf + _k) != 0u) ++_nz; }}\n"
-                              f"{ind}    }}\n"
-                              f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
-                              f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
-                              f"{ind}        std::fprintf(_f, \"[FC3-AUDIO Submit idx=%u #%u] lr=0x%08X buf=0x%08X nz=%u/16 -> ret=0x%08X\\n\",\n"
-                              f"{ind}                     static_cast<unsigned>(_idx), static_cast<unsigned>(_cn),\n"
-                              f"{ind}                     static_cast<unsigned>(_lr), static_cast<unsigned>(_buf),\n"
-                              f"{ind}                     static_cast<unsigned>(_nz), static_cast<unsigned>(_ret));\n"
-                              f"{ind}        std::fclose(_f);\n"
-                              f"{ind}      }}\n"
-                              f"{ind}    }}\n"
+                              f"{ind}  u32 _nz = 0u;\n"
+                              f"{ind}  if (_buf >= 0x40000000u && _buf < 0xFFF00000u) {{\n"
+                              f"{ind}    for (u32 _k = 0u; _k < 64u; _k += 4u) {{ if (REX_LOAD_U32(_buf + _k) != 0u) ++_nz; }}\n"
                               f"{ind}  }}\n"
+                              f"{ind}  __imp__XAudioSubmitRenderDriverFrame(ctx, base);\n"
+                              f"{ind}  Fc3AudioOnSubmit(_idx, _buf, _lr, ctx.r3.u32, _nz);\n"
                               f"{ind}}}"
                           )
                           return blk + (f"\n{ind}return;" if is_tail else "")
@@ -1889,9 +1871,15 @@ jobs:
                               f"{ind}  // FC3 Precision Host Frame Pacer (eliminates 170 FPS menu overheating & 1.31 GHz throttling!)\n"
                               f"{ind}  static const int _fc3_tfps = []() {{\n"
                               f"{ind}    const char* _e = std::getenv(\"FC3_TARGET_FPS\");\n"
-                              f"{ind}    if (!_e || !*_e) return 60;\n"
-                              f"{ind}    int _v = std::atoi(_e);\n"
-                              f"{ind}    return (_v >= 0 && _v <= 120) ? _v : 60;\n"
+                              f"{ind}    int _res = 60;\n"
+                              f"{ind}    if (_e && *_e) {{\n"
+                              f"{ind}      int _v = std::atoi(_e);\n"
+                              f"{ind}      if (_v >= 0 && _v <= 120) _res = _v;\n"
+                              f"{ind}    }}\n"
+                              f"{ind}    char _pbuf[96];\n"
+                              f"{ind}    std::snprintf(_pbuf, sizeof(_pbuf), \"[FC3-PACER] active target=%d fps\", _res);\n"
+                              f"{ind}    Fc3LogGameInfo(_pbuf);\n"
+                              f"{ind}    return _res;\n"
                               f"{ind}  }}();\n"
                               f"{ind}  if (_fc3_tfps > 0) {{\n"
                               f"{ind}    using _Fc3Clk = std::chrono::steady_clock;\n"
@@ -1918,6 +1906,7 @@ jobs:
                       if n_m > 0:
                           vdswap_sites += n_m
                           need_thread_headers = True
+                          need_watch_headers = True
 
                   if need_5378 and "DEFINE_REX_FUNC(sub_82385378)" in ch and "sub_82385378" not in fc3_boot_patched:
                       guard_5378 = (
@@ -2048,6 +2037,10 @@ jobs:
                           'extern "C" void Fc3WatchRegisterO16(uint32_t addr, uint32_t vt) noexcept;\n'
                           'extern "C" uint32_t Fc3WatchGetO16() noexcept;\n'
                           'extern "C" uint32_t Fc3WatchGetVt16() noexcept;\n'
+                          'extern "C" void Fc3LogGameInfo(const char* msg) noexcept;\n'
+                          'extern "C" void Fc3AudioOnReg(uint32_t idx, uint32_t cb, uint32_t arg, uint32_t lr, uint32_t ret) noexcept;\n'
+                          'extern "C" void Fc3AudioOnSubmit(uint32_t idx, uint32_t buf, uint32_t lr, uint32_t ret, uint32_t nz) noexcept;\n'
+                          'extern "C" void Fc3AudioOnUnreg(uint32_t idx, uint32_t lr, uint32_t ret) noexcept;\n'
                       )
                   m_inc = re.search(r'(?m)^#include\s+.*$', out_cf)
                   if m_inc:
@@ -2064,6 +2057,13 @@ jobs:
           audit.append(
               f"[FC3-PACER] Armed precision FC3_TARGET_FPS host frame pacer on {vdswap_sites} VdSwap site(s)"
           )
+          for _p_name, _p_cnt in (
+              ("VdSwap pacer", vdswap_sites),
+              ("MmAllocatePhysicalMemoryEx +0x1000 fix", mm_alloc_ex_sites),
+              ("XAudioSubmitRenderDriverFrame trace", xa_sub_sites),
+          ):
+              if _p_cnt == 0:
+                  print(f"::warning title=Patch inactive::{_p_name} matched 0 sites")
           audit.append(
               f"[FC3-AUDIO-TRACE] Instrumented XAudioReg={xa_reg_sites}, XAudioUnreg={xa_unreg_sites}, "
               f"XAudioSubmit={xa_sub_sites} (slot=idx&7), XMACreate={xma_crt_sites}, cb836BF6E0={len(xa_cb_dump)}"
@@ -2104,11 +2104,114 @@ jobs:
               gf_lines.append(f'#include "{pch_hdr}"')
           gf_lines.append("#include <atomic>")
           gf_lines.append("#include <cstdint>")
+          gf_lines.append("#include <cstdio>")
+          gf_lines.append("#include <cstdlib>")
           gf_lines.append("#include <rex/logging/log_category.h>")
-          gf_lines.append("namespace { std::atomic<uint32_t> g_fc3_w_o16{0}, g_fc3_w_vt16{0}; }")
-          gf_lines.append('extern "C" void Fc3WatchRegisterO16(uint32_t addr, uint32_t vt) noexcept { g_fc3_w_vt16.store(vt, std::memory_order_release); g_fc3_w_o16.store(addr, std::memory_order_release); }')
-          gf_lines.append('extern "C" uint32_t Fc3WatchGetO16() noexcept { return g_fc3_w_o16.load(std::memory_order_acquire); }')
-          gf_lines.append('extern "C" uint32_t Fc3WatchGetVt16() noexcept { return g_fc3_w_vt16.load(std::memory_order_acquire); }')
+          gf_lines.append(textwrap.dedent(r"""
+            namespace {
+            std::atomic<uint32_t> g_fc3_w_o16{0}, g_fc3_w_vt16{0};
+            struct Fc3AudioClientSlot {
+              std::atomic<uint32_t> idx{0xFFFFFFFFu};
+              std::atomic<uint32_t> cb{0};
+              std::atomic<uint32_t> arg{0};
+              std::atomic<uint64_t> submit_total{0};
+              std::atomic<uint64_t> submit_nonzero{0};
+            };
+            constexpr uint32_t kFc3AudioSlots = 16;
+            Fc3AudioClientSlot g_fc3_audio_slots[kFc3AudioSlots];
+            std::atomic<uint32_t> g_fc3_xar_n{0};
+            std::atomic<uint32_t> g_fc3_xau_n{0};
+            std::atomic<uint32_t> g_fc3_xas_err{0};
+            Fc3AudioClientSlot* Fc3AudioFindOrAlloc(uint32_t idx) noexcept {
+              for (uint32_t i = 0; i < kFc3AudioSlots; ++i) {
+                if (g_fc3_audio_slots[i].idx.load(std::memory_order_acquire) == idx) {
+                  return &g_fc3_audio_slots[i];
+                }
+              }
+              for (uint32_t i = 0; i < kFc3AudioSlots; ++i) {
+                uint32_t empty = 0xFFFFFFFFu;
+                if (g_fc3_audio_slots[i].idx.compare_exchange_strong(empty, idx, std::memory_order_acq_rel) || empty == idx) {
+                  return &g_fc3_audio_slots[i];
+                }
+              }
+              return nullptr;
+            }
+            inline void Fc3AppendFaultsLine(const char* line) noexcept {
+              if (const char* fp = std::getenv("FC3_FAULTS_LOG_PATH"); fp && *fp) {
+                if (FILE* f = std::fopen(fp, "a")) {
+                  std::fprintf(f, "%s\n", line);
+                  std::fclose(f);
+                }
+              }
+            }
+            }  // namespace
+            extern "C" void Fc3WatchRegisterO16(uint32_t addr, uint32_t vt) noexcept { g_fc3_w_vt16.store(vt, std::memory_order_release); g_fc3_w_o16.store(addr, std::memory_order_release); }
+            extern "C" uint32_t Fc3WatchGetO16() noexcept { return g_fc3_w_o16.load(std::memory_order_acquire); }
+            extern "C" uint32_t Fc3WatchGetVt16() noexcept { return g_fc3_w_vt16.load(std::memory_order_acquire); }
+            extern "C" void Fc3LogGameInfo(const char* msg) noexcept {
+              if (!msg || !*msg) return;
+              REXLOG_INFO("{}", msg);
+              Fc3AppendFaultsLine(msg);
+            }
+            extern "C" void Fc3AudioOnReg(uint32_t idx, uint32_t cb, uint32_t arg, uint32_t lr, uint32_t ret) noexcept {
+              if (auto* s = Fc3AudioFindOrAlloc(idx)) {
+                s->cb.store(cb, std::memory_order_relaxed);
+                s->arg.store(arg, std::memory_order_relaxed);
+                s->submit_total.store(0, std::memory_order_relaxed);
+                s->submit_nonzero.store(0, std::memory_order_relaxed);
+              }
+              const uint32_t n = g_fc3_xar_n.fetch_add(1, std::memory_order_relaxed) + 1u;
+              char line[224];
+              std::snprintf(line, sizeof(line),
+                            "[FC3-AUDIO RegClient #%u] idx=%u (0x%08X) cb=0x%08X arg=0x%08X lr=0x%08X -> ret=0x%08X",
+                            n, idx, idx, cb, arg, lr, ret);
+              Fc3LogGameInfo(line);
+            }
+            extern "C" void Fc3AudioOnSubmit(uint32_t idx, uint32_t buf, uint32_t lr, uint32_t ret, uint32_t nz) noexcept {
+              uint64_t submits = 0, nonzero = 0;
+              uint32_t cb = 0, arg = 0;
+              if (auto* s = Fc3AudioFindOrAlloc(idx)) {
+                submits = s->submit_total.fetch_add(1, std::memory_order_relaxed) + 1u;
+                nonzero = (nz > 0u) ? (s->submit_nonzero.fetch_add(1, std::memory_order_relaxed) + 1u)
+                                    : s->submit_nonzero.load(std::memory_order_relaxed);
+                cb = s->cb.load(std::memory_order_relaxed);
+                arg = s->arg.load(std::memory_order_relaxed);
+              }
+              const bool is_err = (ret != 0u && g_fc3_xas_err.fetch_add(1, std::memory_order_relaxed) < 8u);
+              if (submits == 1u || submits == 2u || (submits > 0u && (submits % 1000u) == 0u) || is_err) {
+                char line[256];
+                std::snprintf(line, sizeof(line),
+                              "[FC3-AUDIO Stats idx=%u submits=%llu nonzero=%llu] cb=0x%08X arg=0x%08X lr=0x%08X buf=0x%08X nz=%u/16 ret=0x%08X",
+                              idx, static_cast<unsigned long long>(submits), static_cast<unsigned long long>(nonzero),
+                              cb, arg, lr, buf, nz, ret);
+                Fc3LogGameInfo(line);
+              }
+            }
+            extern "C" void Fc3AudioOnUnreg(uint32_t idx, uint32_t lr, uint32_t ret) noexcept {
+              uint64_t submits = 0, nonzero = 0;
+              uint32_t cb = 0, arg = 0;
+              if (auto* s = Fc3AudioFindOrAlloc(idx)) {
+                submits = s->submit_total.load(std::memory_order_relaxed);
+                nonzero = s->submit_nonzero.load(std::memory_order_relaxed);
+                cb = s->cb.load(std::memory_order_relaxed);
+                arg = s->arg.load(std::memory_order_relaxed);
+                s->submit_total.store(0, std::memory_order_relaxed);
+                s->submit_nonzero.store(0, std::memory_order_relaxed);
+                s->idx.store(0xFFFFFFFFu, std::memory_order_release);
+              }
+              const uint32_t n = g_fc3_xau_n.fetch_add(1, std::memory_order_relaxed) + 1u;
+              char line[256];
+              std::snprintf(line, sizeof(line),
+                            "[FC3-AUDIO UnregClient #%u] idx=%u (0x%08X) cb=0x%08X arg=0x%08X lr=0x%08X -> ret=0x%08X",
+                            n, idx, idx, cb, arg, lr, ret);
+              Fc3LogGameInfo(line);
+              std::snprintf(line, sizeof(line),
+                            "[FC3-AUDIO Stats idx=%u submits=%llu nonzero=%llu] cb=0x%08X arg=0x%08X (on UnregClient)",
+                            idx, static_cast<unsigned long long>(submits), static_cast<unsigned long long>(nonzero),
+                            cb, arg);
+              Fc3LogGameInfo(line);
+            }
+          """).strip())
           gf_lines.append("")
           gf_lines.append("// Far Cry 3 (Xbox 360, Title ID 5553088C) — clean A19 iOS hook & ARM64 fiber-switch layer")
           gf_lines.append("#if defined(__aarch64__) && defined(__APPLE__)")
@@ -2404,6 +2507,14 @@ jobs:
               return (base / "Far Cry 3.iso").string();
             }}
 
+            static std::string g_fc3_cfg_log;
+
+            static void Fc3DumpSwallowedSummaries() {{
+              using DumpFn = void (*)();
+              if (auto fn = reinterpret_cast<DumpFn>(dlsym(RTLD_DEFAULT, "Fc3ShieldDumpSummary"))) fn();
+              if (auto fn = reinterpret_cast<DumpFn>(dlsym(RTLD_DEFAULT, "Fc3TrapDumpSummary"))) fn();
+            }}
+
             static void Fc3A19Init() {{
               @autoreleasepool {{
                 NSArray<NSString*>* docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
@@ -2414,30 +2525,37 @@ jobs:
                   NSString* existingCfg = [fm fileExistsAtPath:envPath]
                       ? [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil]
                       : nil;
-                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V13"]) {{
+                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V15"]) {{
                     if (existingCfg.length > 0) {{
                       NSString* bakPath = [docDir stringByAppendingPathComponent:@"fc3_env.bak.txt"];
                       [existingCfg writeToFile:bakPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }}
                     NSString* defCfg =
-                        @"# FC3_CFG_V13 — Far Cry 3 iOS A19 720p + 60 FPS Pacer Config\\n"
-                         "# Разрешение 720p:\\n"
+                        @"# FC3_CFG_V15 — Far Cry 3 iOS A19 Config\\n"
+                         "# Разрешение рендера (меняется без пересборки):\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
-                         "# Точный лимит 60.0 FPS на VdSwap (убирает перегрев 170 FPS в меню и троттлинг 1.31 ГГц!):\\n"
+                         "# Заливка кучи (--runtime.scribble_heap + байт FC3_SCRIBBLE_VALUE):\\n"
+                         "# Для A/B-теста отключи: FC3_SCRIBBLE_HEAP=0\\n"
+                         "FC3_SCRIBBLE_HEAP=1\\n"
+                         "FC3_SCRIBBLE_VALUE=255\\n"
+                         "# Аудиодрайвер (remoteio или sdl3):\\n"
+                         "FC3_APU_DRIVER=remoteio\\n"
+                         "# Частота экрана и хост-пейсер на VdSwap:\\n"
                          "FC3_LOCK_60HZ=1\\n"
                          "FC3_LATE_DRAWABLE=1\\n"
+                         "# FC3_UNLOCK_FPS=1: --guest_display_refresh_cap=true НЕ добавляется (лимит задаёт FC3_TARGET_FPS)\\n"
                          "FC3_UNLOCK_FPS=1\\n"
-                         "FC3_TARGET_FPS=60\\n"
-                         "# FP32 для чистых теней Dunia 2:\\n"
+                         "FC3_TARGET_FPS={def_fps}\\n"
+                         "# FC3_FP16_PS=0: отключить FP16-ускорение пиксельных шейдеров\\n"
                          "FC3_FP16_PS={def_fp16}\\n"
-                         "FC3_APU_DRIVER=remoteio\\n"
                          "FC3_QOS_BOOST=0\\n"
                          "FC3_GPUWAIT_YIELD=1\\n"
                          "FC3_IGNORE_NULL_CALL=1\\n"
                          "FC3_FAULT_SHIELD=1\\n"
-                         "# --- Чистые флаги XeniOS Metal для Far Cry 3 ---\\n"
+                         "# --- Параметры XeniOS Metal (из opt_audit.log) ---\\n"
+                         "--gpu_allow_invalid_upload_range=true\\n"
                          "--clear_memory_page_state=true\\n"
                          "--readback_resolve=true\\n"
                          "--depth_bias_shader_offset=false\\n"
@@ -2466,6 +2584,25 @@ jobs:
                       }}
                     }}
                   }}
+                  // Собираем единую строку [FC3-CFG] со всеми выставленными FC3_* и FC3_METAL_FLAGS
+                  {{
+                    NSDictionary<NSString*, NSString*>* envMap = NSProcessInfo.processInfo.environment;
+                    NSArray<NSString*>* sortedKeys = [[envMap allKeys] sortedArrayUsingSelector:@selector(compare:)];
+                    NSMutableArray<NSString*>* cfgParts = [NSMutableArray array];
+                    BOOL hasMetalFlags = NO;
+                    for (NSString* k in sortedKeys) {{
+                      if ([k hasPrefix:@"FC3_"]) {{
+                        if ([k isEqualToString:@"FC3_METAL_FLAGS"]) hasMetalFlags = YES;
+                        [cfgParts addObject:[NSString stringWithFormat:@"%@=%@", k, envMap[k]]];
+                      }}
+                    }}
+                    if (!hasMetalFlags) {{
+                      [cfgParts addObject:@"FC3_METAL_FLAGS="];
+                    }}
+                    NSString* cfgLine = [NSString stringWithFormat:@"[FC3-CFG] %@", [cfgParts componentsJoinedByString:@" "]];
+                    g_fc3_cfg_log = cfgLine.UTF8String;
+                    NSLog(@"%@", cfgLine);
+                  }}
                   // Рекурсивная автоочистка старого кэша шейдеров (находит реальный путь .xsh/.xpso в Documents/ и Library/Caches!)
                   NSString* logsDirSc = [docDir stringByAppendingPathComponent:@"logs"];
                   [fm createDirectoryAtPath:logsDirSc withIntermediateDirectories:YES attributes:nil error:nil];
@@ -2473,7 +2610,7 @@ jobs:
                   const char* scW = getenv("FC3_RES_WIDTH") ?: "1280";
                   const char* scH = getenv("FC3_RES_HEIGHT") ?: "720";
                   const char* scFlags = getenv("FC3_METAL_FLAGS") ?: "";
-                  NSString* scSig = [NSString stringWithFormat:@"v13|fp16=%s|res=%sx%s|flags=%s", scFp16, scW, scH, scFlags];
+                  NSString* scSig = [NSString stringWithFormat:@"v14|fp16=%s|res=%sx%s|flags=%s", scFp16, scW, scH, scFlags];
                   NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
                   NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
                   if (!scPrev || ![scPrev isEqualToString:scSig]) {{
@@ -2517,6 +2654,9 @@ jobs:
                     NSString* faultsPath = [logsDir stringByAppendingPathComponent:@"fc3_faults.log"];
                     NSString* faultsHdr = [NSString stringWithFormat:@"=== Far Cry 3 Single-Run Error Collector (fc3_image_base=0x%llx) ===\\n",
                                            static_cast<unsigned long long>(imgBase)];
+                    if (!g_fc3_cfg_log.empty()) {{
+                      faultsHdr = [faultsHdr stringByAppendingFormat:@"%s\\n", g_fc3_cfg_log.c_str()];
+                    }}
                     [faultsHdr writeToFile:faultsPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     setenv("FC3_FAULTS_LOG_PATH", faultsPath.UTF8String, 1);
                     NSString* baseHex = [NSString stringWithFormat:@"%llx", static_cast<unsigned long long>(imgBase)];
@@ -2547,6 +2687,12 @@ jobs:
                     swizzle([CADisplayLink class], @selector(setPreferredFrameRateRange:), @selector(fc3_setPreferredFrameRateRange:));
                   }}
                   swizzle([CAMetalLayer class], @selector(nextDrawable), @selector(fc3_nextDrawable));
+                  [NSNotificationCenter.defaultCenter addObserverForName:@"UIApplicationDidEnterBackgroundNotification"
+                                                                  object:nil
+                                                                   queue:nil
+                                                              usingBlock:^(NSNotification*) {{
+                    Fc3DumpSwallowedSummaries();
+                  }}];
                 }});
               }}
             }}
@@ -2570,7 +2716,18 @@ jobs:
           )
           w_main = w_main.replace(
               '"--apu.driver=remoteio",',
-              'std::string("--apu.driver=") + ((std::getenv("FC3_APU_DRIVER") && std::getenv("FC3_APU_DRIVER")[0]) ? std::getenv("FC3_APU_DRIVER") : "remoteio"),'
+              'std::string("--apu.driver=") + ((std::getenv("FC3_APU_DRIVER") && std::getenv("FC3_APU_DRIVER")[0]) ? std::getenv("FC3_APU_DRIVER") : "remoteio"),\n'
+              '        std::string("--runtime.scribble_heap=") + ((std::getenv("FC3_SCRIBBLE_HEAP") && std::getenv("FC3_SCRIBBLE_HEAP")[0] == \'0\') ? "false" : "true"),'
+          )
+          w_main = w_main.replace(
+              "if (game.Init(rex::CLIArgList::Parse(settings))) {",
+              "if (game.Init(rex::CLIArgList::Parse(settings))) {\n      if (!g_fc3_cfg_log.empty()) { REXLOG_INFO(\"{}\", g_fc3_cfg_log); }",
+              1
+          )
+          w_main = w_main.replace(
+              "return game.Shutdown();",
+              "Fc3DumpSwallowedSummaries();\n    return game.Shutdown();",
+              1
           )
           with open(w_main_path, "w", encoding="utf-8") as f:
               f.write(w_main)
@@ -2617,7 +2774,8 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/out/ios-arm64
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v7-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          # поднимать версию при любой правке inline-патчей в этом yml
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v9-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build A19 ReXGlue 0.13.1 iOS runtime
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && steps.cache-rexglue-fc3.outputs.cache-hit != 'true' }}
@@ -3162,11 +3320,29 @@ jobs:
                               f'{indent}  if (_fc3_tn <= 24u) {{ std::fprintf(stderr, "[FC3-TRAP] #%u target=0x%08X lr=0x%08X r3=0x%08X r4=0x%08X r31=0x%08X\\n", '
                               f'_fc3_tn, _fc3_tgt, static_cast<uint32_t>({ctx_var}.lr), {ctx_var}.r3.u32, {ctx_var}.r4.u32, {ctx_var}.r31.u32); }}'
                           )
+                      trap_helper = (
+                          "\n#include <atomic>\n#include <cstdio>\n#include <cstdlib>\n"
+                          "namespace {\n"
+                          "std::atomic<uint32_t> g_fc3_trap_total{0};\n"
+                          "std::atomic<uint32_t> g_fc3_trap_ignored{0};\n"
+                          "std::atomic<bool> g_fc3_trap_atexit_reg{false};\n"
+                          "}  // namespace\n"
+                          "extern \"C\" __attribute__((visibility(\"default\"))) void Fc3TrapDumpSummary() noexcept {\n"
+                          "  const uint32_t tot = g_fc3_trap_total.load(std::memory_order_relaxed);\n"
+                          "  const uint32_t ign = g_fc3_trap_ignored.load(std::memory_order_relaxed);\n"
+                          "  if (const char* fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); fp && *fp) {\n"
+                          "    if (FILE* f = std::fopen(fp, \"a\")) {\n"
+                          "      std::fprintf(f, \"[FC3-TRAP SUMMARY] total=%u ignored=%u\\n\", tot, ign);\n"
+                          "      std::fclose(f);\n"
+                          "    }\n"
+                          "  }\n"
+                          "}\n"
+                      )
                       trap_guard = (
                           f"{indent}{{\n"
                           f"{indent}  const uint32_t _fc3_tgt = static_cast<uint32_t>({arg_expr});\n"
-                          f"{indent}  static std::atomic<uint32_t> _fc3_trap_cnt{{0}};\n"
-                          f"{indent}  const uint32_t _fc3_tn = _fc3_trap_cnt.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                          f"{indent}  const uint32_t _fc3_tn = g_fc3_trap_total.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                          f"{indent}  if (!g_fc3_trap_atexit_reg.exchange(true, std::memory_order_acq_rel)) {{ std::atexit(&Fc3TrapDumpSummary); }}\n"
                           f"{indent}  static const bool _fc3_allow_null = []() {{\n"
                           f"{indent}    const char* _e = std::getenv(\"FC3_IGNORE_NULL_CALL\");\n"
                           f"{indent}    return !(_e && _e[0] == '0');\n"
@@ -3176,15 +3352,14 @@ jobs:
                           f"{indent}    return (_e && _e[0] == '1');\n"
                           f"{indent}  }}();\n"
                           f"{indent}  const bool _fc3_ign = (_fc3_tgt == 0u && _fc3_allow_null) || _fc3_allow_all;\n"
+                          f"{indent}  const uint32_t _fc3_ic = _fc3_ign ? (g_fc3_trap_ignored.fetch_add(1, std::memory_order_relaxed) + 1u) : g_fc3_trap_ignored.load(std::memory_order_relaxed);\n"
                           f"{log_line}\n"
-                          f"{indent}  if (_fc3_tn <= 64u) {{\n"
-                          f"{indent}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
-                          f"{indent}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
-                          f"{indent}        std::fprintf(_f, \"[FC3-TRAP #%u] target=0x%08X lr=0x%08X r3=0x%08X r4=0x%08X r31=0x%08X ignored=%d\\n\",\n"
-                          f"{indent}                     _fc3_tn, _fc3_tgt, static_cast<uint32_t>({ctx_var}.lr),\n"
-                          f"{indent}                     {ctx_var}.r3.u32, {ctx_var}.r4.u32, {ctx_var}.r31.u32, _fc3_ign ? 1 : 0);\n"
-                          f"{indent}        std::fclose(_f);\n"
-                          f"{indent}      }}\n"
+                          f"{indent}  if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
+                          f"{indent}    if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
+                          f"{indent}      std::fprintf(_f, \"[FC3-TRAP #%u] target=0x%08X lr=0x%08X r3=0x%08X r4=0x%08X r31=0x%08X ignored=%d ignored_total=%u\\n\",\n"
+                          f"{indent}                   _fc3_tn, _fc3_tgt, static_cast<uint32_t>({ctx_var}.lr),\n"
+                          f"{indent}                   {ctx_var}.r3.u32, {ctx_var}.r4.u32, {ctx_var}.r31.u32, _fc3_ign ? 1 : 0, _fc3_ic);\n"
+                          f"{indent}      std::fclose(_f);\n"
                           f"{indent}    }}\n"
                           f"{indent}  }}\n"
                           f"{indent}  if (_fc3_ign) {{\n"
@@ -3194,12 +3369,11 @@ jobs:
                           f"{indent}}}\n"
                       )
                       tnew = ttxt[:m_fatal.start()] + trap_guard + ttxt[m_fatal.start():]
-                      extra_h = "\n#include <atomic>\n#include <cstdio>\n#include <cstdlib>\n"
                       inc_m = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', tnew, flags=re.M))
                       if inc_m:
-                          tnew = tnew[:inc_m[-1].end()] + extra_h + tnew[inc_m[-1].end():]
+                          tnew = tnew[:inc_m[-1].end()] + trap_helper + tnew[inc_m[-1].end():]
                       else:
-                          tnew = extra_h + tnew
+                          tnew = trap_helper + tnew
                       with open(fp_t, "w", encoding="utf-8") as f:
                           f.write(tnew)
                       trap_patched = True
@@ -3550,8 +3724,8 @@ jobs:
                 return false;
               }
 
-              if (is_new || slot_hits == 50u) {
-                const uint32_t uid = is_new ? (g_fc3_shield_unique.fetch_add(1, std::memory_order_relaxed) + 1u) : (slot_idx + 1u);
+              const uint32_t uid = is_new ? (g_fc3_shield_unique.fetch_add(1, std::memory_order_relaxed) + 1u) : (slot_idx + 1u);
+              {
                 int fd = Fc3EnsureShieldFd();
                 if (fd >= 0) {
                   uint32_t glr = 0;
@@ -3563,29 +3737,27 @@ jobs:
                   }
                   const uint64_t host_lr = Fc3ReadLr(ss);
                   const uint64_t lr_off = (img_base && host_lr >= img_base && host_lr < img_base + 0x20000000ULL) ? (host_lr - img_base) : 0u;
-                  char buf[256];
+                  char buf[288];
                   char* p = buf;
                   char* end = buf + sizeof(buf) - 1;
                   p = Fc3AppendStr(p, end, "[FC3-SHIELD #");
+                  p = Fc3AppendDec(p, end, total);
+                  p = Fc3AppendStr(p, end, " slot=");
                   p = Fc3AppendDec(p, end, uid);
                   p = Fc3AppendStr(p, end, "] op=");
                   p = Fc3AppendStr(p, end, is_load ? "READ" : "WRITE");
-                  p = Fc3AppendStr(p, end, " guest=0x");
+                  p = Fc3AppendStr(p, end, " target=0x");
                   p = Fc3AppendHex(p, end, fault_addr & 0xFFFFFFFFULL, 8);
                   p = Fc3AppendStr(p, end, " pc_off=0x");
                   p = Fc3AppendHex(p, end, img_base ? (pc - img_base) : pc, 8);
-                  if (lr_off != 0u) {
-                    p = Fc3AppendStr(p, end, " lr_off=0x");
-                    p = Fc3AppendHex(p, end, lr_off, 8);
-                  }
+                  p = Fc3AppendStr(p, end, " lr_off=0x");
+                  p = Fc3AppendHex(p, end, lr_off, 8);
+                  p = Fc3AppendStr(p, end, " glr=0x");
+                  p = Fc3AppendHex(p, end, glr, 8);
                   p = Fc3AppendStr(p, end, " insn=0x");
                   p = Fc3AppendHex(p, end, insn, 8);
                   p = Fc3AppendStr(p, end, is_vec ? " reg=v" : " reg=x");
                   p = Fc3AppendDec(p, end, rt);
-                  if (glr != 0u) {
-                    p = Fc3AppendStr(p, end, " glr=0x");
-                    p = Fc3AppendHex(p, end, glr, 8);
-                  }
                   p = Fc3AppendStr(p, end, " hits=");
                   p = Fc3AppendDec(p, end, slot_hits);
                   p = Fc3AppendStr(p, end, "\n");
@@ -3603,6 +3775,7 @@ jobs:
 
             extern "C" __attribute__((visibility("default"))) bool Fc3TrySurviveGuestFaultC(int signo, siginfo_t* info, void* raw_ctx) noexcept;
             extern "C" __attribute__((visibility("default"))) void Fc3ShieldInit(const char* log_path, uint64_t image_base, int enabled);
+            extern "C" __attribute__((visibility("default"))) void Fc3ShieldDumpSummary() noexcept;
 
             extern "C" __attribute__((visibility("default")))
             bool Fc3TrySurviveGuestFaultC(int signo, siginfo_t* info, void* raw_ctx) noexcept {
@@ -3610,10 +3783,29 @@ jobs:
             }
 
             extern "C" __attribute__((visibility("default")))
+            void Fc3ShieldDumpSummary() noexcept {
+              int fd = Fc3EnsureShieldFd();
+              if (fd < 0) return;
+              char buf[160];
+              char* p = buf;
+              char* end = buf + sizeof(buf) - 1;
+              p = Fc3AppendStr(p, end, "[FC3-SHIELD SUMMARY] total=");
+              p = Fc3AppendDec(p, end, g_fc3_shield_total.load(std::memory_order_relaxed));
+              p = Fc3AppendStr(p, end, " unique=");
+              p = Fc3AppendDec(p, end, g_fc3_shield_unique.load(std::memory_order_relaxed));
+              p = Fc3AppendStr(p, end, "\n");
+              (void)::write(fd, buf, static_cast<size_t>(p - buf));
+            }
+
+            extern "C" __attribute__((visibility("default")))
             void Fc3ShieldInit(const char* log_path, uint64_t image_base, int enabled) {
               g_fc3_shield_enabled.store(enabled ? 1 : 0, std::memory_order_release);
               if (image_base != 0u) {
                 g_fc3_shield_img_base.store(image_base, std::memory_order_release);
+              }
+              static std::atomic<bool> s_atexit_reg{false};
+              if (!s_atexit_reg.exchange(true, std::memory_order_acq_rel)) {
+                std::atexit(&Fc3ShieldDumpSummary);
               }
               if (log_path && *log_path) {
                 int nfd = ::open(log_path, O_WRONLY | O_CREAT | O_APPEND, 0644);
@@ -3710,6 +3902,121 @@ jobs:
                   print(msg)
                   sdk_fc3_log.append(msg + "\n")
 
+          # 4g. FC3 GRAPHICS ROOT FIX (5553088C.toml): scribble_heap_value = 255 (0xFF) instead of hardcoded 0xCD!
+          #     Official Far Cry 3 Xenia config requires scribble_heap=true + scribble_heap_value=255 (0xFF)
+          #     because Dunia 2 relies on uninitialized heap bytes being 0xFF (not 0x00 or 0xCD) for lighting/materials!
+          scribble_patched = 0
+          scribble_helper = (
+              "\n#include <cstdlib>\n"
+              "namespace {\n"
+              "[[maybe_unused]] inline int Fc3ScribbleFillByte() noexcept {\n"
+              "  static const int val = []() {\n"
+              "    const char* e = std::getenv(\"FC3_SCRIBBLE_VALUE\");\n"
+              "    if (!e || !*e) return 0xFF;\n"
+              "    int v = std::atoi(e);\n"
+              "    return (v >= 0 && v <= 255) ? v : 0xFF;\n"
+              "  }();\n"
+              "  return val;\n"
+              "}\n"
+              "}  // namespace\n"
+          )
+          for dp, dn, fns in os.walk(os.path.join(rex_src, "src")):
+              dn[:] = [d for d in dn if d not in (".git", "thirdparty", "out", "build")]
+              for fn in sorted(fns):
+                  if not fn.endswith((".cc", ".cpp", ".h", ".mm")):
+                      continue
+                  fp_s = os.path.join(dp, fn)
+                  stxt = open(fp_s, encoding="utf-8", errors="replace").read()
+                  if "scribble_heap" not in stxt:
+                      continue
+                  srel = os.path.relpath(fp_s, rex_src)
+                  slns = stxt.splitlines()
+                  for li, ln in enumerate(slns):
+                      if "scribble_heap" in ln:
+                          sdk_fc3_log.append(
+                              f"[SCRIBBLE-CTX] {srel}:L{li+1}:\n"
+                              + "\n".join(f"  L{k+1}: {slns[k]}" for k in range(max(0, li - 4), min(len(slns), li + 10)))
+                              + "\n"
+                          )
+                  if fn.endswith((".cc", ".cpp")) and "Fc3ScribbleFillByte" not in stxt:
+                      # Replace 0xCD / 0xcd byte inside memset(..., 0xCD, ...) calls when scribble_heap is in this file
+                      pat_cd = re.compile(r'(std::memset\s*\([^;\n]+?,\s*)(0x[cC][dD]|205)(\s*,[^;\n]+\))')
+                      pat_cd2 = re.compile(r'(\bmemset\s*\([^;\n]+?,\s*)(0x[cC][dD]|205)(\s*,[^;\n]+\))')
+                      snew, n1 = pat_cd.subn(r'\1Fc3ScribbleFillByte()\3', stxt)
+                      snew, n2 = pat_cd2.subn(r'\1Fc3ScribbleFillByte()\3', snew)
+                      n_sc = n1 + n2
+                      if n_sc > 0:
+                          snew = insert_top_level_unconditional(snew, scribble_helper)
+                          with open(fp_s, "w", encoding="utf-8") as f:
+                              f.write(snew)
+                          scribble_patched += n_sc
+                          msg = f"[PATCH-SDK-FC3] {srel}: patched {n_sc} scribble_heap memset(0xCD) -> Fc3ScribbleFillByte() (default 0xFF / 255!)"
+                          print(msg)
+                          sdk_fc3_log.append(msg + "\n")
+          sdk_fc3_log.append(f"[SCRIBBLE-SUMMARY] Total scribble_heap 0xCD -> Fc3ScribbleFillByte() sites patched: {scribble_patched}\n")
+          if scribble_patched == 0:
+              print("::warning title=Patch inactive::scribble_heap 0xCD -> Fc3ScribbleFillByte matched 0 sites")
+
+          # 4h. FC3 PROLOGUE AUDIO ROOT FIX & AUDIT (5553088C.toml: xma_decoder="old"):
+          #     Scans ReXGlue 0.13.1 APU/XMA sources, auto-switches any new/old XMA decoder flag to "old" (FC3_XMA_OLD=1),
+          #     and logs exact APU/XMA files & key decoder code into opt_audit.log for zero-guesswork verification!
+          apu_files = []
+          xma_patched = 0
+          for dp, dn, fns in os.walk(os.path.join(rex_src, "src")):
+              dn[:] = [d for d in dn if d not in (".git", "thirdparty", "out", "build")]
+              for fn in sorted(fns):
+                  if not fn.endswith((".cc", ".cpp", ".h", ".mm")):
+                      continue
+                  fp_a = os.path.join(dp, fn)
+                  arel = os.path.relpath(fp_a, rex_src)
+                  low_r = arel.lower()
+                  if any(k in low_r for k in ("apu", "audio", "xma")):
+                      apu_files.append(arel)
+                      atxt = open(fp_a, encoding="utf-8", errors="replace").read()
+                      # Auto-patch any CVar/flag selecting new vs old XMA decoder
+                      if any(k in atxt for k in ("use_new_decoder", "xma_decoder", "XmaContextNew", "XmaContextOld")):
+                          alns = atxt.splitlines()
+                          for li, ln in enumerate(alns):
+                              if any(k in ln for k in ("use_new_decoder", "xma_decoder", "XmaContextNew", "XmaContextOld")):
+                                  sdk_fc3_log.append(
+                                      f"[XMA-DEC-CTX] {arel}:L{li+1}:\n"
+                                      + "\n".join(f"  L{k+1}: {alns[k]}" for k in range(max(0, li - 3), min(len(alns), li + 8)))
+                                      + "\n"
+                                  )
+                          anew = atxt
+                          anew, nx1 = re.subn(
+                              r'(\buse_new_decoder\b[^=\n]*=\s*)true\b',
+                              r'\1false /* FC3_XMA_OLD */',
+                              anew
+                          )
+                          anew, nx2 = re.subn(
+                              r'(DEFINE_bool\s*\(\s*use_new_decoder\s*,\s*)true(\s*,)',
+                              r'\1false\2',
+                              anew
+                          )
+                          anew, nx3 = re.subn(
+                              r'(DEFINE_string\s*\(\s*xma_decoder\s*,\s*)"new"(\s*,)',
+                              r'\1"old"\2',
+                              anew
+                          )
+                          if (nx1 + nx2 + nx3) > 0 and anew != atxt:
+                              with open(fp_a, "w", encoding="utf-8") as f:
+                                  f.write(anew)
+                              xma_patched += (nx1 + nx2 + nx3)
+                              msg = f"[PATCH-SDK-FC3] {arel}: switched XMA decoder default -> old ({nx1 + nx2 + nx3} site(s))"
+                              print(msg)
+                              sdk_fc3_log.append(msg + "\n")
+          sdk_fc3_log.append(f"[APU-FILES] ({len(apu_files)} files): " + ", ".join(apu_files[:40]) + "\n")
+          sdk_fc3_log.append(f"[XMA-SUMMARY] Auto-patched XMA old-decoder sites: {xma_patched}\n")
+          if xma_patched == 0:
+              print("::warning title=Patch inactive::XMA old-decoder patch matched 0 sites")
+          # Dump compact excerpts of XMA decoder / audio_system / xboxkrnl_audio into opt_audit.log
+          for arel in apu_files:
+              low_b = os.path.basename(arel).lower()
+              if low_b.endswith((".cpp", ".cc")) and any(k in low_b for k in ("xma_decoder", "xma_context", "audio_system", "xboxkrnl_audio")):
+                  atxt = open(os.path.join(rex_src, arel), encoding="utf-8", errors="replace").read()
+                  sdk_fc3_log.append(f"\n=== [REX-APU-SRC] {arel} ({len(atxt)} bytes) ===\n{atxt[:3500]}\n")
+
           assert shield_patched, "FATAL: FC3_FAULT_SHIELD was NOT injected into src/base/crash_posix.cpp::ReporterSignalHandler!"
 
           # ВСЕГДА сначала пишем opt_audit.log и печатаем диагностику, и только потом проверяем xfile_patched!
@@ -3769,7 +4076,8 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/out/ios-arm64
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v7-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          # поднимать версию при любой правке inline-патчей в этом yml
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v9-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Restore cached A19 XeniOS Metal driver for Far Cry 3
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -3777,7 +4085,8 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-fc3-v3-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          # поднимать версию при любой правке inline-патчей в этом yml
+          key: xenith-metal-driver-ios26-fc3-v5-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -3819,61 +4128,60 @@ jobs:
         run: |
           set -euo pipefail
 
-          clone_xenios_sha() {
-            local target_ref="$1"
-            rm -rf deps/XeniOS
-            mkdir -p deps/XeniOS
-            local full_sha
-            full_sha=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/xenios-jp/XeniOS/commits/$target_ref" \
-              | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))" || true)
-            if [ ${#full_sha} -eq 40 ]; then
-              git -C deps/XeniOS init
-              git -C deps/XeniOS remote add origin https://github.com/xenios-jp/XeniOS.git
-              git -C deps/XeniOS fetch --depth 1 origin "$full_sha"
-              git -C deps/XeniOS checkout FETCH_HEAD
-            else
-              rm -rf deps/XeniOS
-              git clone --depth 1 https://github.com/xenios-jp/XeniOS.git deps/XeniOS
-              if [ "$target_ref" != "HEAD" ]; then
-                git -C deps/XeniOS fetch --unshallow || true
-                git -C deps/XeniOS checkout "$target_ref"
-              fi
-            fi
-          }
-
-          USED_XENIOS_REF="0761cac"
-          if [ "$XENIOS_REV" = "latest_auto" ]; then
-            echo "[XENIOS] Probing latest upstream xenios-jp/XeniOS HEAD..."
-            clone_xenios_sha "HEAD"
-            PATCH_OK=1
-            for patch in workspace/xenith/metal-driver/patches/*.patch; do
-              if ! git -C deps/XeniOS apply --check "$PWD/$patch" 2>/dev/null; then
-                echo "[XENIOS-FALLBACK] Patch $(basename "$patch") conflicts with upstream HEAD -> falling back cleanly to 0761cac" | tee -a build_logs/opt_audit.log
-                PATCH_OK=0
-                break
-              fi
+          # Log all Xenith metal-driver patches for transparency
+          {
+            echo "=== [XENITH-PATCHES] ==="
+            for _p in workspace/xenith/metal-driver/patches/*.patch; do
+              echo "  $(basename "$_p") ($(wc -l < "$_p" | tr -d ' ') lines)"
             done
-            if [ "$PATCH_OK" = "1" ]; then
-              USED_XENIOS_REF="HEAD($(git -C deps/XeniOS rev-parse --short HEAD))"
-              echo "[XENIOS-UPSTREAM] All Xenith Metal patches apply cleanly on $USED_XENIOS_REF!" | tee -a build_logs/opt_audit.log
-            else
-              clone_xenios_sha "0761cac"
-              USED_XENIOS_REF="0761cac"
-            fi
+          } | tee -a build_logs/opt_audit.log
+
+          cat > /tmp/fc3_build_xenios_once.sh << 'XEOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          TARGET_REF="$1"
+          rm -rf deps/XeniOS workspace/xenith/local/xenios-gpu/ios
+          mkdir -p deps/XeniOS
+
+          FULL_SHA=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
+            "https://api.github.com/repos/xenios-jp/XeniOS/commits/$TARGET_REF" \
+            | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))" || true)
+          if [ ${#FULL_SHA} -eq 40 ]; then
+            git -C deps/XeniOS init -q
+            git -C deps/XeniOS remote add origin https://github.com/xenios-jp/XeniOS.git
+            git -C deps/XeniOS fetch --depth 1 origin "$FULL_SHA"
+            git -C deps/XeniOS checkout -q FETCH_HEAD
           else
-            clone_xenios_sha "0761cac"
+            rm -rf deps/XeniOS
+            git clone --depth 1 https://github.com/xenios-jp/XeniOS.git deps/XeniOS
+            if [ "$TARGET_REF" != "HEAD" ]; then
+              git -C deps/XeniOS fetch --unshallow || true
+              git -C deps/XeniOS checkout -q "$TARGET_REF"
+            fi
           fi
-          echo "[XENIOS] Building Metal driver from: $USED_XENIOS_REF" | tee -a build_logs/opt_audit.log
+
+          CUR_SHORT=$(git -C deps/XeniOS rev-parse --short HEAD)
+          CUR_SUBJ=$(git -C deps/XeniOS log -1 --format='%ci %s')
+          echo "[XENIOS] Trying ref=$TARGET_REF -> $CUR_SHORT ($CUR_SUBJ)" | tee -a build_logs/opt_audit.log
 
           FC3_APPLIED_PATCHES=""
           for patch in workspace/xenith/metal-driver/patches/*.patch; do
             bn=$(basename "$patch")
-            echo "Applying Metal patch $bn..."
-            if git -C deps/XeniOS apply "$PWD/$patch"; then
+            echo "Applying Metal patch $bn on $CUR_SHORT..."
+            if git -C deps/XeniOS apply "$PWD/$patch" 2>/dev/null; then
+              FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
+            elif git -C deps/XeniOS apply --ignore-whitespace --3way "$PWD/$patch" 2>/dev/null; then
+              echo "[XENIOS] Patch $bn applied via --3way" | tee -a build_logs/opt_audit.log
+              FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
+            elif (cd deps/XeniOS && patch -p1 --fuzz=3 --batch --forward -i "$PWD/$patch" >/dev/null 2>&1); then
+              echo "[XENIOS] Patch $bn applied via patch --fuzz=3" | tee -a build_logs/opt_audit.log
               FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
             else
-              echo "::warning::Patch $bn already applied or skipped"
+              echo "[XENIOS-PATCH-FAIL] Patch $bn failed on $CUR_SHORT!" | tee -a build_logs/opt_audit.log
+              if [ "$TARGET_REF" = "HEAD" ]; then
+                exit 42
+              fi
+              echo "::warning::Patch $bn skipped on fallback $CUR_SHORT"
             fi
           done
           echo "Pre-applied Metal patches: $FC3_APPLIED_PATCHES"
@@ -4195,6 +4503,12 @@ jobs:
           for _cv in sorted(set(cvars_found)):
               if any(k in _cv.lower() for k in ("readback", "render_target", "depth", "gamma", "metal_", "edram", "clear_memory", "occlusion", "upload_range", "vsync", "refresh")):
                   opt_lines.append("  " + _cv + "\n")
+          _cp_cc = "deps/XeniOS/src/xenia/gpu/command_processor.cc"
+          if os.path.isfile(_cp_cc):
+              _cpt = open(_cp_cc, encoding="utf-8", errors="replace").read()
+              _moq = re.search(r"DEFINE_string\(\s*occlusion_query.*?\);", _cpt, re.S)
+              if _moq:
+                  opt_lines.append("[OCCLUSION-QUERY-DEF] " + _moq.group(0).replace("\n", " ") + "\n")
 
           with open("build_logs/xenios_cvars.txt", "w", encoding="utf-8") as f:
               f.write("\n".join(sorted(set(cvars_found))) + "\n")
@@ -4320,6 +4634,22 @@ jobs:
           fi
           echo "[OK] Built FC3 A19 librexgpu-xenos-metal.dylib cleanly."
 
+          XEOF
+          sed -i '' 's/^          //' /tmp/fc3_build_xenios_once.sh
+          chmod +x /tmp/fc3_build_xenios_once.sh
+
+          if [ "$XENIOS_REV" = "latest_auto" ]; then
+            if bash /tmp/fc3_build_xenios_once.sh "HEAD"; then
+              echo "[XENIOS-SUCCESS] Built fresh upstream XeniOS HEAD cleanly!" | tee -a build_logs/opt_audit.log
+            else
+              echo "[XENIOS-FALLBACK] Fresh upstream HEAD failed (see build logs) -> falling back cleanly to 0761cac!" | tee -a build_logs/opt_audit.log
+              bash /tmp/fc3_build_xenios_once.sh "0761cac"
+            fi
+          else
+            bash /tmp/fc3_build_xenios_once.sh "0761cac"
+          fi
+          rm -f /tmp/fc3_build_xenios_once.sh
+
           rm -rf deps/XeniOS
           df -h
 
@@ -4329,7 +4659,8 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-fc3-v3-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          # поднимать версию при любой правке inline-патчей в этом yml
+          key: xenith-metal-driver-ios26-fc3-v5-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -4623,7 +4954,7 @@ jobs:
 
           (
             cd dist
-            zip -1 -r -y -q "FarCry3-iOS-A19-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.res_preset }}-unsigned.ipa" Payload
+            zip -1 -r -y -q "FarCry3-iOS-A19-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 

@@ -105,21 +105,35 @@ jobs:
           ninja --version
           ccache --version | head -n 1
 
-      - name: Clone Metal driver, iOS shell donor & F-Cry3-NX reference
+      - name: Clone Metal driver, iOS shell donor & F-Cry3-NX reference (parallel sparse)
         run: |
           set -euo pipefail
           mkdir -p workspace
 
-          # 1. Из Xenith берём ТОЛЬКО metal-driver (лаунчер Xenith полностью вырезан)
-          git clone --depth 1 --filter=blob:none --sparse https://github.com/ibuhs/Xenith.git workspace/xenith
-          git -C workspace/xenith sparse-checkout set --cone metal-driver
+          # Параллельное клонирование всех 3 репо (экономит ~15-20 сек на каждом билде)
+          (
+            git clone --depth 1 --filter=blob:none --sparse https://github.com/ibuhs/Xenith.git workspace/xenith
+            git -C workspace/xenith sparse-checkout set --cone metal-driver
+          ) &
+          PID_X=$!
 
-          # 2. Проверенная iOS-оболочка и ReXGlue 0.13.1 iOS-патчи (используется как чистый каркас для Far Cry 3)
-          git clone --depth 1 https://github.com/ibuhs/WolverineiOS.git workspace/ios-shell-donor
+          git clone --depth 1 https://github.com/ibuhs/WolverineiOS.git workspace/ios-shell-donor &
+          PID_W=$!
 
-          # 3. Референс Far Cry 3 ReXGlue (plv890/F-Cry3-NX) — манифест/карта функций TU5, если в репо ещё нет своего
-          git clone --depth 1 https://github.com/plv890/F-Cry3-NX.git workspace/fcry3-nx \
-            || echo "::warning::Не удалось клонировать plv890/F-Cry3-NX — используем локальный конфиг из репозитория"
+          (
+            if [ "${{ github.event.inputs.build_mode }}" = "audit_only_1min" ]; then
+              git clone --depth 1 https://github.com/plv890/F-Cry3-NX.git workspace/fcry3-nx \
+                || echo "::warning::Не удалось клонировать plv890/F-Cry3-NX — используем локальный конфиг"
+            else
+              git clone --depth 1 --filter=blob:none --sparse https://github.com/plv890/F-Cry3-NX.git workspace/fcry3-nx \
+                && git -C workspace/fcry3-nx sparse-checkout set --no-cone /app/overrides.toml \
+                || echo "::warning::Не удалось клонировать plv890/F-Cry3-NX — используем локальный конфиг"
+            fi
+          ) &
+          PID_N=$!
+
+          wait "$PID_X" "$PID_W"
+          wait "$PID_N" || true
 
       - name: Locate or fetch Far Cry 3 default.xex & Title Update 5
         env:
@@ -189,26 +203,26 @@ jobs:
           fi
           rm -rf workspace/assets_stage
 
-      - name: Download ReXGlue 0.13.1 macOS SDK
+      - name: Restore cached ReXGlue 0.13.1 macOS SDK (pre-patched for LiveContainer)
+        id: cache-rexglue-sdk
+        uses: actions/cache/restore@v4
+        with:
+          path: deps/rexglue-sdk
+          key: rexglue-sdk-0131-mac-arm64-lc-v1
+
+      - name: Download & patch ReXGlue 0.13.1 macOS SDK (skipped on cache hit)
         run: |
           set -euo pipefail
           mkdir -p deps/rexglue-sdk
 
-          curl -fSL "https://github.com/rexglue/rexglue-sdk/releases/download/v0.13.1/rexglue-sdk-0.13.1-mac-arm64.zip" \
-            -o deps/rexglue-sdk.zip
-          unzip -q deps/rexglue-sdk.zip -d deps/rexglue-sdk
-          rm -f deps/rexglue-sdk.zip
+          if [ "${{ steps.cache-rexglue-sdk.outputs.cache-hit }}" != "true" ] || [ -z "$(find "$PWD/deps/rexglue-sdk" -type f -name "rexglue" -print -quit 2>/dev/null || true)" ]; then
+            curl -fSL "https://github.com/rexglue/rexglue-sdk/releases/download/v0.13.1/rexglue-sdk-0.13.1-mac-arm64.zip" \
+              -o deps/rexglue-sdk.zip
+            unzip -q -o deps/rexglue-sdk.zip -d deps/rexglue-sdk
+            rm -f deps/rexglue-sdk.zip
 
-          REXGLUE_BIN=$(find "$PWD/deps/rexglue-sdk" -type f -name "rexglue" -print -quit)
-          test -n "$REXGLUE_BIN"
-          REXGLUE_SDK_ROOT=$(dirname "$(dirname "$REXGLUE_BIN")")
-          chmod +x "$REXGLUE_BIN"
-          test -f "$REXGLUE_SDK_ROOT/include/rex/ppc/context.h"
-          echo "REXGLUE_BIN=$REXGLUE_BIN" >> "$GITHUB_ENV"
-          echo "REXGLUE_SDK_ROOT=$REXGLUE_SDK_ROOT" >> "$GITHUB_ENV"
-
-          # Всегда отключаем глобальные operator new/delete в deps/rexglue-sdk для LiveContainer
-          python3 - << 'PYEOF'
+            # Отключаем глобальные operator new/delete в deps/rexglue-sdk для LiveContainer (один раз до сохранения в кэш)
+            python3 - << 'PYEOF'
           import os, re
 
           def disable_global_new_delete(src):
@@ -366,15 +380,44 @@ jobs:
               f.write("".join(log_lines))
           print(f"[OK] Patched deps/rexglue-sdk global operator new/delete overrides: {total}")
           PYEOF
+          else
+            echo "[CACHE-HIT] Reusing pre-patched deps/rexglue-sdk (0 sec download/patch!)"
+          fi
+
+          REXGLUE_BIN=$(find "$PWD/deps/rexglue-sdk" -type f -name "rexglue" -print -quit)
+          test -n "$REXGLUE_BIN"
+          REXGLUE_SDK_ROOT=$(dirname "$(dirname "$REXGLUE_BIN")")
+          chmod +x "$REXGLUE_BIN"
+          test -f "$REXGLUE_SDK_ROOT/include/rex/ppc/context.h"
+          echo "REXGLUE_BIN=$REXGLUE_BIN" >> "$GITHUB_ENV"
+          echo "REXGLUE_SDK_ROOT=$REXGLUE_SDK_ROOT" >> "$GITHUB_ENV"
+
+      - name: Save cached ReXGlue 0.13.1 macOS SDK
+        if: ${{ steps.cache-rexglue-sdk.outputs.cache-hit != 'true' && success() }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: deps/rexglue-sdk
+          key: rexglue-sdk-0131-mac-arm64-lc-v1
+
+      - name: Restore cached sanitized Far Cry 3 codegen (skips 438-file rexglue codegen!)
+        if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
+        id: cache-fc3-codegen
+        uses: actions/cache/restore@v4
+        with:
+          path: workspace/fc3-ios/local/generated_raw
+          key: fc3-codegen-raw-v1-${{ env.XEX_SHA256 }}-${{ env.FC3_TU5_FILE }}
 
       - name: Run ReXGlue 0.13.1 codegen for Far Cry 3 & assemble standalone iOS app (A19 ULTRA-MAX + LiveContainer)
         env:
           RES_PRESET: ${{ github.event.inputs.res_preset }}
           METAL_PROFILE: ${{ github.event.inputs.metal_profile }}
+          BUILD_MODE: ${{ github.event.inputs.build_mode }}
+          CODEGEN_CACHE_HIT: ${{ steps.cache-fc3-codegen.outputs.cache-hit }}
         run: |
           set -euo pipefail
           python3 - << 'PYEOF'
-          import glob, os, re, shutil, subprocess, textwrap
+          import glob, json, os, re, shutil, subprocess, textwrap
 
           audit = []
           fc3_log = []
@@ -403,644 +446,6 @@ jobs:
               if os.path.isfile(sf):
                   shutil.copy2(sf, os.path.join(fc3_dir, single_f))
           shutil.copytree(os.path.join(fc3_dir, "templates"), os.path.join(fc3_dir, "local/templates"), dirs_exist_ok=True)
-
-          # Инвентаризация F-Cry3-NX и локального config/ для прозрачной диагностики
-          fc3_log.append("=== Local repo config/ inventory ===\n")
-          for cand_root in ("config", "."):
-              if os.path.isdir(cand_root):
-                  for fn in sorted(os.listdir(cand_root)):
-                      if fn.endswith(".toml"):
-                          fc3_log.append(f"  {os.path.join(cand_root, fn)}\n")
-          if os.path.isdir(os.path.join(nx_dir, "app")):
-              fc3_log.append("=== plv890/F-Cry3-NX app/ inventory ===\n")
-              for dp, dn, fns in os.walk(os.path.join(nx_dir, "app")):
-                  dn[:] = [d for d in dn if d not in (".git", "deko", "me")]
-                  for fn in sorted(fns):
-                      if fn.endswith((".toml", ".cpp", ".h")) or fn == "CMakeLists.txt":
-                          fc3_log.append("  " + os.path.relpath(os.path.join(dp, fn), nx_dir) + "\n")
-
-          # 2. Строим чистый ReXGlue 0.13.1 манифест для Far Cry 3:
-          #    Приоритет 1: локальный config/fc3_tu5.toml (если пользователь положил свой под 003B8D49)
-          #    Приоритет 2: чистый ReXGlue 0.13.1 манифест без адресов Росомахи (setjmp/longjmp вырезаны!) и без адресов чужого диска 6F6EAD36
-          def build_clean_fc3_manifest(tu5_name):
-              lines = [
-                  'template_dir = "templates"',
-                  '',
-                  '[project]',
-                  'name = "fc3"',
-                  'sdk_version = "0.13.1"',
-                  'game_root = "input"',
-                  '',
-                  '[entrypoint]',
-                  'file_path = "input/default.xex"',
-                  'out_directory_path = "generated/default"',
-              ]
-              if tu5_name and tu5_name.lower().endswith(".xexp"):
-                  lines.append(f'patch_file_path = "input/{tu5_name}"')
-              return "\n".join(lines) + "\n"
-
-          manifest_candidates = []
-          for p in ("config/fc3_tu5.toml", "config/fc3_manifest.toml", "fc3_tu5.toml", "fc3_manifest.toml"):
-              if os.path.isfile(p):
-                  manifest_candidates.append(p)
-          for p in sorted(glob.glob("config/*.toml") + glob.glob("*.toml")):
-              if p not in manifest_candidates:
-                  manifest_candidates.append(p)
-
-          chosen_manifest = None
-          for cand in manifest_candidates:
-              txt = open(cand, encoding="utf-8", errors="ignore").read()
-              if any(k in txt for k in ("file_path", "default.xex", "project_name", "midasm_hook", "functions", "[entrypoint]")):
-                  chosen_manifest = cand
-                  break
-
-          manifest_dst = os.path.join(fc3_dir, "local/fc3_manifest.toml")
-          tu5_file = os.environ.get("FC3_TU5_FILE", "").strip()
-          if chosen_manifest:
-              raw_m = open(chosen_manifest, encoding="utf-8", errors="replace").read()
-              fc3_log.append(f"\n=== Selected local FC3 manifest: {chosen_manifest} ({len(raw_m)} bytes) ===\n")
-              fc3_log.append("\n".join(raw_m.splitlines()[:60]) + "\n")
-              # Копируем соседние .toml (например overrides.toml), если они лежат рядом с локальным манифестом
-              cand_dir = os.path.dirname(chosen_manifest) or "."
-              for sib in glob.glob(os.path.join(cand_dir, "*.toml")):
-                  if os.path.abspath(sib) != os.path.abspath(chosen_manifest):
-                      shutil.copy2(sib, os.path.join(fc3_dir, "local", os.path.basename(sib)))
-              m_patched = raw_m
-              m_patched = re.sub(r'(?m)^(\s*file_path\s*=\s*)"[^"]*"', r'\1"input/default.xex"', m_patched)
-              m_patched = re.sub(r'(?m)^(\s*out_directory_path\s*=\s*)"[^"]*"', r'\1"generated/default"', m_patched)
-              m_patched = re.sub(r'(?m)^(\s*game_root\s*=\s*)"[^"]*"', r'\1"input"', m_patched)
-              if "template_dir" not in m_patched:
-                  m_patched = 'template_dir = "templates"\n' + m_patched
-              if tu5_file and tu5_file.lower().endswith(".xexp"):
-                  if re.search(r'(?m)^\s*patch_file_path\s*=', m_patched):
-                      m_patched = re.sub(r'(?m)^(\s*patch_file_path\s*=\s*)"[^"]*"', rf'\1"input/{tu5_file}"', m_patched)
-                  else:
-                      m_patched = re.sub(r'(?m)^(\s*file_path\s*=\s*"input/default\.xex"\s*)$', rf'\1\npatch_file_path = "input/{tu5_file}"', m_patched, count=1)
-              with open(manifest_dst, "w", encoding="utf-8") as f:
-                  f.write(m_patched)
-              audit.append(f"[MANIFEST] Adapted local FC3 manifest from {chosen_manifest}")
-          else:
-              with open(manifest_dst, "w", encoding="utf-8") as f:
-                  f.write(build_clean_fc3_manifest(tu5_file))
-              audit.append("[MANIFEST] Generated clean ReXGlue 0.13.1 FC3 manifest (name=fc3, zero Wolverine setjmp/longjmp addresses)")
-
-          # 2b. Подготавливаем очищенный overrides_nx.toml из F-Cry3-NX/app/overrides.toml
-          #     (подтверждено по fc3_audit.log: адреса 0x83615650, 0x83615920, 0x8362B300, 0x8363CE50, 0x83493B70, 0x8237E408
-          #     совпадают 1-в-1 на образе 003B8D49! Вырезаем только [[midasm_hook]], чтобы не тащить Switch-хуки.)
-          detected_table_hdrs = []
-          nx_ovr = os.path.join(nx_dir, "app/overrides.toml")
-          nx_ovr_dst = os.path.join(fc3_dir, "local/overrides_nx.toml")
-          has_nx_ovr = False
-          if os.path.isfile(nx_ovr):
-              ovr_txt = open(nx_ovr, encoding="utf-8", errors="replace").read()
-              for m_th in re.finditer(r'(?m)^\[([A-Za-z0-9_.-]*functions[A-Za-z0-9_.-]*)\]\s*$', ovr_txt):
-                  hdr_nm = m_th.group(1)
-                  if hdr_nm not in detected_table_hdrs:
-                      detected_table_hdrs.append(hdr_nm)
-              # Фильтруем секции [[*midasm_hook*]] (если есть), оставляя setjmp/longjmp, [functions], switch_tables и др.
-              clean_ovr_lines = []
-              skip_section = False
-              skipped_hooks = 0
-              for raw_ln in ovr_txt.splitlines():
-                  s_ln = raw_ln.strip()
-                  if s_ln.startswith("[[") and s_ln.endswith("]]"):
-                      if "midasm_hook" in s_ln.lower():
-                          skip_section = True
-                          skipped_hooks += 1
-                          continue
-                      skip_section = False
-                  elif s_ln.startswith("[") and not s_ln.startswith("[[") and s_ln.endswith("]"):
-                      skip_section = False
-                  if not skip_section:
-                      clean_ovr_lines.append(raw_ln)
-              with open(nx_ovr_dst, "w", encoding="utf-8") as f:
-                  f.write("\n".join(clean_ovr_lines) + "\n")
-              has_nx_ovr = True
-              fc3_log.append(f"[NX-OVERRIDES] Prepared overrides_nx.toml ({len(clean_ovr_lines)} lines, stripped {skipped_hooks} midasm_hook block(s))\n")
-
-          # 3. Запускаем ReXGlue 0.13.1 codegen:
-          #    Сначала транзакционно пробуем полный overrides_nx.toml (через includes = ["overrides_nx.toml"] в [entrypoint]),
-          #    при любом отказе мгновенно откатываемся на чистый манифест + авто-резолвер!
-          rexglue_bin = os.environ["REXGLUE_BIN"]
-          local_dir = os.path.join(fc3_dir, "local")
-          gen_dir = os.path.join(fc3_dir, "local/generated/default")
-
-          def run_codegen():
-              return subprocess.run([rexglue_bin, "codegen", "fc3_manifest.toml"],
-                                    cwd=local_dir, capture_output=True, text=True)
-
-          def parse_unresolved(stderr_txt):
-              found = []
-              seen_u = set()
-              for mu in re.finditer(r'Unresolved\s+(?:function|(?:b|bl|branch|call)\s+target)\s+0x([0-9A-Fa-f]{8})(?:\s+from\s+0x([0-9A-Fa-f]{8}))?', stderr_txt):
-                  tgt = int(mu.group(1), 16)
-                  if tgt not in seen_u:
-                      seen_u.add(tgt)
-                      found.append(tgt)
-              return found
-
-          def collect_defined_sub_addrs():
-              addrs = []
-              pat_s = re.compile(r'(?m)^[ \t]*(?:(?:DEFINE_REX_FUNC|PPC_FUNC_IMPL|REX_FUNC|REX_PPC_FUNC)\s*\(\s*(?:__imp__)?|(?:extern\s+"C"\s+)?void\s+)sub_([0-9A-Fa-f]{8})\b')
-              if os.path.isdir(gen_dir):
-                  for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
-                      ctxt = open(cf, encoding="utf-8", errors="ignore").read()
-                      for ms in pat_s.finditer(ctxt):
-                          addrs.append(int(ms.group(1), 16))
-              return sorted(set(addrs))
-
-          def append_manifest_functions(base_toml, table_hdr, func_entries):
-              entry_lines = [f"0x{addr_i:08X} = {rhs}" for addr_i, rhs in sorted(func_entries.items())]
-              m_exist = re.search(rf'(?m)^\[{re.escape(table_hdr)}\]\s*$', base_toml)
-              if m_exist:
-                  return base_toml[:m_exist.end()] + "\n" + "\n".join(entry_lines) + base_toml[m_exist.end():]
-              return "\n".join([base_toml.rstrip(), "", f"[{table_hdr}]"] + entry_lines) + "\n"
-
-          nx_ovr_applied = False
-          if not chosen_manifest and has_nx_ovr:
-              clean_m = build_clean_fc3_manifest(tu5_file)
-              m_ep0 = re.search(r'(?m)^\[entrypoint\]\s*$', clean_m)
-              if m_ep0:
-                  nx_m = clean_m[:m_ep0.end()] + '\nincludes = ["overrides_nx.toml"]' + clean_m[m_ep0.end():]
-                  with open(manifest_dst, "w", encoding="utf-8") as f:
-                      f.write(nx_m)
-                  res = run_codegen()
-                  if res.returncode == 0:
-                      nx_ovr_applied = True
-                      audit.append("[NX-OVERRIDES] Applied full F-Cry3-NX overrides.toml (setjmp/longjmp + vtable/CRT pointers + gaps + 0x83493B70 split)")
-                      fc3_log.append(f"[NX-OVERRIDES] ReXGlue 0.13.1 accepted overrides_nx.toml cleanly (unresolved={[hex(x) for x in parse_unresolved(res.stderr)]})\n")
-                  else:
-                      err_tail = res.stderr.strip().splitlines()[-6:]
-                      fc3_log.append(f"[NX-OVERRIDES] Rejected overrides_nx.toml (rc={res.returncode}):\n" + "\n".join(err_tail) + "\n")
-                      fc3_log.append("[NX-OVERRIDES] Falling back to clean manifest + auto-resolver...\n")
-                      with open(manifest_dst, "w", encoding="utf-8") as f:
-                          f.write(clean_m)
-                      res = run_codegen()
-              else:
-                  res = run_codegen()
-          else:
-              res = run_codegen()
-              if res.returncode != 0 and chosen_manifest:
-                  fc3_log.append(f"[WARN] codegen with {chosen_manifest} failed (rc={res.returncode}):\n{res.stderr[-2000:]}\n")
-                  fc3_log.append("[FALLBACK] Retrying codegen with clean ReXGlue 0.13.1 FC3 manifest (name=fc3)...\n")
-                  with open(manifest_dst, "w", encoding="utf-8") as f:
-                      f.write(build_clean_fc3_manifest(tu5_file))
-                  res = run_codegen()
-
-          base_manifest_txt = open(manifest_dst, encoding="utf-8").read()
-          last_manifest_on_disk = base_manifest_txt
-          unresolved = parse_unresolved(res.stderr) if res.returncode == 0 else []
-          resolved_entries = {}
-          active_table_hdr = None
-
-          # Итеративно резолвим все Unresolved function (напр. 0x8363CE50), чтобы не падать с SIGABRT в рантайме!
-          for round_idx in range(1, 5):
-              if res.returncode != 0 or not unresolved:
-                  break
-              fc3_log.append(f"[RESOLVER] Round {round_idx}: found {len(unresolved)} unresolved target(s): {[hex(x) for x in unresolved]}\n")
-              known_addrs = collect_defined_sub_addrs()
-
-              split_entries = {}
-              plain_entries = {}
-              for tgt in unresolved:
-                  plain_entries[tgt] = "{}"
-                  split_entries[tgt] = "{}"
-                  prev_cands = [a for a in known_addrs if a < tgt]
-                  if prev_cands:
-                      prev_a = prev_cands[-1]
-                      diff = tgt - prev_a
-                      if 4 <= diff <= 0x20000:
-                          split_entries[prev_a] = f"{{ size = 0x{diff:X} }}"
-                          fc3_log.append(f"[RESOLVER] Candidate split for 0x{tgt:08X}: prev sub_0x{prev_a:08X} (size=0x{diff:X})\n")
-
-              if active_table_hdr:
-                  table_candidates = [active_table_hdr]
-              else:
-                  table_candidates = []
-                  for th in (["entrypoint.functions", "functions"] + detected_table_hdrs):
-                      if th not in table_candidates:
-                          table_candidates.append(th)
-
-              attempt_plans = []
-              for th in table_candidates:
-                  merged_plain = dict(resolved_entries)
-                  merged_plain.update(plain_entries)
-                  attempt_plans.append((f"{th}/plain", th, merged_plain))
-                  if split_entries != plain_entries:
-                      merged_split = dict(resolved_entries)
-                      merged_split.update(split_entries)
-                      attempt_plans.append((f"{th}/split", th, merged_split))
-
-              round_improved = False
-              best_res = res
-              best_manifest = open(manifest_dst, encoding="utf-8").read()
-              best_unresolved = unresolved
-
-              for plan_name, th, entries_map in attempt_plans:
-                  cand_toml = append_manifest_functions(base_manifest_txt, th, entries_map)
-                  with open(manifest_dst, "w", encoding="utf-8") as f:
-                      f.write(cand_toml)
-                  try_res = run_codegen()
-                  last_manifest_on_disk = cand_toml
-                  if try_res.returncode == 0:
-                      new_unres = parse_unresolved(try_res.stderr)
-                      fc3_log.append(f"[RESOLVER] Plan {plan_name}: rc=0, remaining unresolved={[hex(x) for x in new_unres]}\n")
-                      if len(new_unres) < len(best_unresolved) or (set(unresolved) - set(new_unres)):
-                          best_res = try_res
-                          best_manifest = cand_toml
-                          best_unresolved = new_unres
-                          resolved_entries = dict(entries_map)
-                          active_table_hdr = th
-                          round_improved = True
-                          if not new_unres:
-                              break
-                  else:
-                      err_tail = try_res.stderr.strip().splitlines()[-3:]
-                      fc3_log.append(f"[RESOLVER] Plan {plan_name}: rc={try_res.returncode} ({' | '.join(err_tail)})\n")
-
-              with open(manifest_dst, "w", encoding="utf-8") as f:
-                  f.write(best_manifest)
-              # Гарантируем, что файлы в generated/default/ на диске 100% соответствуют best_manifest!
-              if best_manifest != last_manifest_on_disk:
-                  best_res = run_codegen()
-                  last_manifest_on_disk = best_manifest
-              if not round_improved:
-                  res = best_res
-                  fc3_log.append(f"[RESOLVER] Could not eliminate remaining unresolved via manifest: {[hex(x) for x in best_unresolved]}\n")
-                  break
-              res = best_res
-              unresolved = best_unresolved
-
-          # Диагностика контекста вокруг 0x8362B300 / любых оставшихся Unresolved вызовов в сгенерированных .cpp
-          if res.returncode == 0 and unresolved:
-              for tgt in unresolved:
-                  hex_s = f"{tgt:08X}"
-                  for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
-                      ctxt = open(cf, encoding="utf-8", errors="ignore").read()
-                      if hex_s.lower() in ctxt.lower():
-                          clines = ctxt.splitlines()
-                          for li, ln in enumerate(clines):
-                              if hex_s.lower() in ln.lower():
-                                  fc3_log.append(f"[UNRESOLVED-CTX] {os.path.basename(cf)}:{li+1}:\n" + "\n".join(clines[max(0, li-6):min(len(clines), li+7)]) + "\n---\n")
-                                  break
-                          break
-
-          with open("build_logs/codegen.log", "w", encoding="utf-8") as f:
-              f.write(f"Return code: {res.returncode}\n=== STDOUT ===\n{res.stdout}\n=== STDERR ===\n{res.stderr}\n")
-          print(res.stderr[-2500:])
-          if res.returncode != 0:
-              with open("build_logs/fc3_audit.log", "w", encoding="utf-8") as f:
-                  f.write("".join(fc3_log))
-              raise SystemExit(f"rexglue codegen failed for Far Cry 3 with code {res.returncode}")
-          if unresolved:
-              audit.append(f"[WARN] Remaining unresolved codegen target(s): {[hex(x) for x in unresolved]}")
-              with open("build_logs/fc3_audit.log", "w", encoding="utf-8") as f:
-                  f.write("\n".join(audit) + "\n\n" + "".join(fc3_log))
-              raise SystemExit(f"Unresolved runtime call target(s) still present after auto-resolver: {[hex(x) for x in unresolved]} — aborting early before 6-min C++ build!")
-          if resolved_entries:
-              audit.append(f"[RESOLVER] Auto-resolved ALL missing FC3 functions via [{active_table_hdr}]: {[hex(k) for k in sorted(resolved_entries)]}")
-
-          # 3b. Автодетект setjmp_address и longjmp_address в default.xex (Media ID 003B8D49) по сигнатуре CRT
-          #     Учитываем И PPC-комментарии ReXGlue 0.13.1 (`// stfd`, `// std`, `// lfd`, `// ld`), И C++ вызовы памяти,
-          #     плюс проверяем наличие 20-байтного стаба перед setjmp (как 0x83615650 -> 0x83615664 в Far Cry 3!).
-          def detect_crt_setjmp_longjmp():
-              pat_fn_hdr = re.compile(r'(?m)^[ \t]*(?:[A-Z0-9_]*FUNC[A-Z0-9_]*\s*\(\s*(?:__imp__)?|(?:extern\s+"C"\s+)?void\s+)(sub_([0-9A-Fa-f]{8}))\b')
-              pat_ppc_st = re.compile(r'//\s*(?:stfd|std|stvx|stw)\b')
-              pat_ppc_ld = re.compile(r'//\s*(?:lfd|ld|lvx|lwz)\b')
-              pat_reg_assign = re.compile(r'\bctx\.(?:r1[3-9]|r2[0-9]|r3[01]|f1[4-9]|f2[0-9]|f3[01])\.(?:u64|s64|f64)\s*=')
-              setjmp_cands = []
-              longjmp_cands = []
-              all_funcs_map = {}  # addr -> (fname, body)
-              for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
-                  ctxt = open(cf, encoding="utf-8", errors="ignore").read()
-                  matches = list(pat_fn_hdr.finditer(ctxt))
-                  for idx_m, mm in enumerate(matches):
-                      addr_i = int(mm.group(2), 16)
-                      b_start = mm.start()
-                      b_end = matches[idx_m + 1].start() if idx_m + 1 < len(matches) else len(ctxt)
-                      body = ctxt[b_start:b_end]
-                      if 0x83600000 <= addr_i <= 0x83640000:
-                          all_funcs_map[addr_i] = (os.path.basename(cf), body)
-                      has_f = ("f14" in body and "f20" in body and "f31" in body)
-                      has_r = ("r14" in body and "r20" in body and "r31" in body)
-                      if not (has_f and has_r):
-                          continue
-                      st_cnt = (
-                          body.count("PPC_STORE_U64") + body.count("STORE_U64")
-                          + body.count("store_and_swap") + len(pat_ppc_st.findall(body))
-                      )
-                      ld_cnt = (
-                          body.count("PPC_LOAD_U64") + body.count("LOAD_U64")
-                          + body.count("load_and_swap") + len(pat_ppc_ld.findall(body))
-                      )
-                      assign_cnt = len(pat_reg_assign.findall(body))
-                      has_vmx = ("stvx" in body or "lvx" in body or "STORE_U128" in body or "LOAD_U128" in body or "ctx.v14" in body)
-                      if (st_cnt >= 16 and st_cnt > ld_cnt * 2) or (st_cnt >= 16 and assign_cnt <= 4):
-                          setjmp_cands.append((addr_i, st_cnt, ld_cnt, assign_cnt, has_vmx, os.path.basename(cf)))
-                      elif (ld_cnt >= 16 and ld_cnt > st_cnt * 2) or (assign_cnt >= 18):
-                          longjmp_cands.append((addr_i, st_cnt, ld_cnt, assign_cnt, has_vmx, os.path.basename(cf)))
-              # Приоритет: ближайшая пара (setjmp < longjmp в пределах 0x8000 байт), особенно рядом с 0x83615xxx
-              best_pair = None
-              best_score = (1 << 30, 1 << 30)
-              for sa, st_s, _, _, vmx_s, _ in setjmp_cands:
-                  for la, _, ld_l, _, vmx_l, _ in longjmp_cands:
-                      if 0 < (la - sa) <= 0x8000:
-                          near_ref = abs(sa - 0x83615650)
-                          vmx_pen = 0 if (vmx_s and vmx_l) else 1
-                          score = (vmx_pen, near_ref + (la - sa))
-                          if score < best_score:
-                              best_score = score
-                              best_pair = (sa, la)
-              if not best_pair and setjmp_cands and longjmp_cands:
-                  best_pair = (setjmp_cands[0][0], longjmp_cands[0][0])
-              # Проверяем: если прямо перед setjmp-saver (в пределах 0x10..0x24 байт) есть стаб (bnectr / mtctr / вызов saver),
-              # регистрируем начало стаба (именно его вызывают все 9 call sites в Far Cry 3!)
-              stub_note = ""
-              if best_pair:
-                  sa, la = best_pair
-                  for prev_a in sorted(all_funcs_map.keys(), reverse=True):
-                      if 0x0C <= (sa - prev_a) <= 0x24:
-                          p_body = all_funcs_map[prev_a][1]
-                          p_lines_cnt = sum(1 for _l in p_body.splitlines() if _l.strip())
-                          calls_saver = (f"sub_{sa:08X}" in p_body or f"sub_{sa:08x}" in p_body or f"loc_{sa:08X}" in p_body or f"loc_{sa:08x}" in p_body)
-                          is_crt_stub = ("bnectr" in p_body and "mtctr" in p_body and p_lines_cnt <= 30)
-                          if p_lines_cnt <= 35 and (calls_saver or is_crt_stub):
-                              stub_note = f"promoted setjmp saver 0x{sa:08X} -> stub 0x{prev_a:08X}"
-                              best_pair = (prev_a, la)
-                              break
-              return best_pair, setjmp_cands, longjmp_cands, stub_note, all_funcs_map
-
-          cur_m_txt = open(manifest_dst, encoding="utf-8").read()
-          crt_funcs_near = {}
-          if not nx_ovr_applied and "setjmp_address" not in cur_m_txt and "longjmp_address" not in cur_m_txt:
-              sj_pair, sj_cands, lj_cands, stub_note, crt_funcs_near = detect_crt_setjmp_longjmp()
-              fc3_log.append(f"[CRT-SCAN] setjmp candidates: {[(hex(a), st, ld, asg, vmx, f) for a, st, ld, asg, vmx, f in sj_cands[:6]]}\n")
-              fc3_log.append(f"[CRT-SCAN] longjmp candidates: {[(hex(a), st, ld, asg, vmx, f) for a, st, ld, asg, vmx, f in lj_cands[:6]]}\n")
-              if stub_note:
-                  fc3_log.append(f"[CRT-SCAN] {stub_note}\n")
-              if sj_pair:
-                  sa, la = sj_pair
-                  m_ep = re.search(r'(?m)^\[entrypoint\]\s*$', cur_m_txt)
-                  if m_ep:
-                      patched_sj_toml = (
-                          cur_m_txt[:m_ep.end()]
-                          + f"\nsetjmp_address = 0x{sa:08X}\nlongjmp_address = 0x{la:08X}"
-                          + cur_m_txt[m_ep.end():]
-                      )
-                      with open(manifest_dst, "w", encoding="utf-8") as f:
-                          f.write(patched_sj_toml)
-                      sj_res = run_codegen()
-                      sj_unres = parse_unresolved(sj_res.stderr) if sj_res.returncode == 0 else [1]
-                      if sj_res.returncode == 0 and not sj_unres:
-                          res = sj_res
-                          cur_m_txt = patched_sj_toml
-                          audit.append(f"[CRT-PATCH] Auto-configured setjmp=0x{sa:08X}, longjmp=0x{la:08X} in [entrypoint]")
-                          fc3_log.append(f"[CRT-PATCH] Re-ran codegen cleanly with setjmp=0x{sa:08X}, longjmp=0x{la:08X}\n")
-                      else:
-                          fc3_log.append(f"[CRT-WARN] setjmp/longjmp codegen rejected (rc={sj_res.returncode}, unres={sj_unres}) -> reverting\n")
-                          with open(manifest_dst, "w", encoding="utf-8") as f:
-                              f.write(cur_m_txt)
-                          res = run_codegen()
-              else:
-                  fc3_log.append("[CRT-SCAN] No setjmp/longjmp pair matched f14..f31+r14..r31 signature\n")
-                  # Дампим имена функций в окне 0x83615400..0x83615E00 для мгновенной ручной проверки
-                  near_sj = [f"0x{a:08X}@{crt_funcs_near[a][0]}" for a in sorted(crt_funcs_near) if 0x83615400 <= a <= 0x83615E00]
-                  fc3_log.append(f"[CRT-SCAN] Functions in 0x83615400..0x83615E00: {near_sj[:20]}\n")
-
-          # 3c. Точный фикс разрывов функций (напр. sub_83493B70 -> loc_83494058 в fc3_recomp.331.cpp):
-          #     Используем строгий regex определений (НЕ REX_CALL_INDIRECT_FUNC!), и если overrides_nx.toml не применился —
-          #     применяем проверенный разрез sub_83493B70 (end = 0x83493D58) + sub_83493D58 (end = 0x83494068).
-          def find_undeclared_goto_addrs():
-              lbl_p = re.compile(r'(?m)^[ \t]*(loc_[0-9A-Fa-f]+)\s*:')
-              gt_p = re.compile(r'\bgoto\s+(loc_([0-9A-Fa-f]{8}))\s*;')
-              fn_p = re.compile(r'(?m)^[ \t]*(?:(?:DEFINE_REX_FUNC|PPC_FUNC_IMPL|REX_FUNC|REX_PPC_FUNC)\s*\(\s*(?:__imp__)?sub_[0-9A-Fa-f]{8}\s*\)|(?:extern\s+"C"\s+)?void\s+sub_[0-9A-Fa-f]{8}\s*\()')
-              found_addrs = set()
-              for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
-                  ctxt = open(cf, encoding="utf-8", errors="ignore").read()
-                  if "goto loc_" not in ctxt:
-                      continue
-                  ms = list(fn_p.finditer(ctxt))
-                  for i_m, mm in enumerate(ms):
-                      body = ctxt[mm.start():(ms[i_m + 1].start() if i_m + 1 < len(ms) else len(ctxt))]
-                      if "goto loc_" not in body:
-                          continue
-                      decl = set(lbl_p.findall(body))
-                      for mg in gt_p.finditer(body):
-                          if mg.group(1) not in decl:
-                              found_addrs.add(int(mg.group(2), 16))
-              return sorted(found_addrs)
-
-          gap_addrs = find_undeclared_goto_addrs()
-          if gap_addrs:
-              fc3_log.append(f"[GAP-FIX] Detected {len(gap_addrs)} undeclared cross-fn goto target(s): {[hex(a) for a in gap_addrs[:20]]}\n")
-              if len(gap_addrs) <= 32:
-                  gap_table = active_table_hdr or "entrypoint.functions"
-                  gap_entries = {}
-                  if 0x83494058 in gap_addrs or 0x83494048 in gap_addrs or 0x83494044 in gap_addrs:
-                      gap_entries[0x83493B70] = "{ end = 0x83493D58 }"
-                      gap_entries[0x83493D58] = "{ end = 0x83494068 }"
-                  for a in gap_addrs:
-                      if a not in (0x83494058, 0x83494048, 0x83494044) and f"0x{a:08X}" not in cur_m_txt and f"0x{a:08x}" not in cur_m_txt:
-                          gap_entries[a] = "{}"
-                  if gap_entries:
-                      cand_gap_toml = append_manifest_functions(cur_m_txt, gap_table, gap_entries)
-                      with open(manifest_dst, "w", encoding="utf-8") as f:
-                          f.write(cand_gap_toml)
-                      gap_res = run_codegen()
-                      gap_unres = parse_unresolved(gap_res.stderr) if gap_res.returncode == 0 else [1]
-                      after_gaps = find_undeclared_goto_addrs() if (gap_res.returncode == 0 and not gap_unres) else None
-                      if gap_res.returncode == 0 and not gap_unres and after_gaps is not None and len(after_gaps) < len(gap_addrs):
-                          res = gap_res
-                          cur_m_txt = cand_gap_toml
-                          audit.append(f"[GAP-FIX] Resolved gap(s) in [{gap_table}] ({len(gap_addrs)} -> {len(after_gaps)} remaining)")
-                          fc3_log.append(f"[GAP-FIX] ReXGlue accepted gap fix cleanly (remaining={[hex(a) for a in after_gaps]})\n")
-                      else:
-                          fc3_log.append(f"[GAP-WARN] Reverted gap fix (rc={gap_res.returncode}, unres={gap_unres}, after={after_gaps})\n")
-                          with open(manifest_dst, "w", encoding="utf-8") as f:
-                              f.write(cur_m_txt)
-                          res = run_codegen()
-
-          # 3d. Точечный аудит чёрного экрана (100% ответа за 1 прогон: F-Cry3-NX manifest/overrides/fibers/XHttp/AllocRange
-          #     + ReXGlue 0.13.1 shim/threading.cpp, fiber_posix.cpp, xboxkrnl_threading.cpp + хвост sub_8363CE50)
-          for full_rel, lim in (
-              ("app/fc3_manifest.toml", 8000),
-              ("app/src/fc3_app.h", 8000),
-              ("sdk/src/kernel/crt/threading.cpp", 14000),
-          ):
-              efp = os.path.join(nx_dir, full_rel)
-              if os.path.isfile(efp):
-                  etxt = open(efp, encoding="utf-8", errors="replace").read()
-                  fc3_log.append(f"\n=== F-Cry3-NX {full_rel} ({len(etxt)} bytes) ===\n{etxt[:lim]}\n")
-
-          # Все нестандартные строки (не пустые `= { }`) из F-Cry3-NX/app/overrides.toml
-          if os.path.isfile(nx_ovr):
-              ovr_lines = open(nx_ovr, encoding="utf-8", errors="replace").read().splitlines()
-              spec_ovr = [
-                  f"L{li+1}: {ln}" for li, ln in enumerate(ovr_lines)
-                  if ln.strip() and not ln.strip().startswith("#")
-                  and not re.match(r'^"0x[0-9A-Fa-f]{8}"\s*=\s*\{\s*\}(?:\s*#.*)?$', ln.strip())
-              ]
-              fc3_log.append(f"\n=== F-Cry3-NX app/overrides.toml NON-TRIVIAL entries ({len(spec_ovr)} lines) ===\n" + "\n".join(spec_ovr[:200]) + "\n")
-
-          # Поиск XHttp / Fiber / AllocRange / VdSwap / NetDll в F-Cry3-NX/sdk/src
-          for rel_f, kws in (
-              ("sdk/src/kernel/xam/xam_net.cpp", ("xhttp", "http", "wsastartup")),
-              ("sdk/src/codegen/sig_scanner.cpp", ("fiber", "setjmp", "longjmp", "rexcrt_")),
-              ("sdk/src/kernel/xboxkrnl/xboxkrnl_memory.cpp", ("allocrange", "0x1901", "min_addr_range")),
-              ("sdk/src/kernel/xboxkrnl/xboxkrnl_video.cpp", ("fc3", "vdswap", "waitforvblank", "vblank")),
-              ("sdk/src/kernel/xam/xam_user.cpp", ("fc3", "signin", "profile", "xamuser")),
-          ):
-              fp_k = os.path.join(nx_dir, rel_f)
-              if not os.path.isfile(fp_k):
-                  continue
-              lns_k = open(fp_k, encoding="utf-8", errors="replace").read().splitlines()
-              matched_k = []
-              shown_k = set()
-              for li, ln in enumerate(lns_k):
-                  low = ln.lower()
-                  if any(k in low for k in kws):
-                      for ki in range(max(0, li - 2), min(len(lns_k), li + 10)):
-                          if ki not in shown_k:
-                              shown_k.add(ki)
-                              matched_k.append(f"  L{ki+1}: {lns_k[ki]}")
-                      if len(matched_k) > 90:
-                          break
-              if matched_k:
-                  fc3_log.append(f"\n=== F-Cry3-NX {rel_f} (matches={kws}) ===\n" + "\n".join(matched_k) + "\n")
-
-          # Вся история крашей/зависаний из заголовков комментариев F-Cry3-NX/app/src/fc3_debug_hooks.cpp
-          nx_dbg = os.path.join(nx_dir, "app/src/fc3_debug_hooks.cpp")
-          if os.path.isfile(nx_dbg):
-              d_lns = open(nx_dbg, encoding="utf-8", errors="replace").read().splitlines()
-              dbg_summary = [
-                  f"L{li+1}: {ln}" for li, ln in enumerate(d_lns)
-                  if ln.strip().startswith("//") and any(k in ln.lower() for k in ("crash", "boot", "hang", "deadlock", "fiber", "xhttp", "dirty", "prototype", "blocker", "hack", "fix"))
-                  or "REX_HOOK" in ln
-              ]
-              fc3_log.append(f"\n=== F-Cry3-NX fc3_debug_hooks.cpp SUMMARY ({len(dbg_summary)} lines) ===\n" + "\n".join(dbg_summary[:180]) + "\n")
-              fc3_log.append("\n=== F-Cry3-NX fc3_debug_hooks.cpp L370..L785 (SwitchToFiber + 0x5555AAAA + sub_8365D018) ===\n" + "\n".join(f"L{k+1}: {d_lns[k]}" for k in range(369, min(785, len(d_lns)))) + "\n")
-          nx_state_doc = os.path.join(nx_dir, "docs/FC3NX-STATE.md")
-          if os.path.isfile(nx_state_doc):
-              st_txt = open(nx_state_doc, encoding="utf-8", errors="replace").read()
-              fc3_log.append(f"\n=== F-Cry3-NX docs/FC3NX-STATE.md ({len(st_txt)} bytes) ===\n{st_txt[:10000]}\n")
-
-          # Быстрый sparse-осмотр ReXGlue 0.13.1 (shim/threading.cpp, fiber_posix.cpp, xboxkrnl_threading.cpp, xam_net.cpp XHttp)
-          rex_probe = "workspace/rexglue-0131-probe"
-          if not os.path.isdir(rex_probe):
-              subprocess.run(
-                  ["git", "clone", "--branch", "v0.13.1", "--depth", "1", "--filter=blob:none", "--sparse",
-                   "https://github.com/rexglue/rexglue-sdk.git", rex_probe],
-                  capture_output=True, text=True
-              )
-              if os.path.isdir(rex_probe):
-                  subprocess.run(
-                      ["git", "-C", rex_probe, "sparse-checkout", "set",
-                       "src/kernel/shim/threading.cpp",
-                       "src/base/fiber_posix.cpp",
-                       "src/kernel/xboxkrnl/xboxkrnl_threading.cpp",
-                       "src/xam/xam_net.cpp",
-                       "src/kernel/xam/xam_forwards.cpp"],
-                      capture_output=True, text=True
-                  )
-          for rp_rel, r_lim in (
-              ("src/kernel/shim/threading.cpp", 10000),
-              ("src/base/fiber_posix.cpp", 6000),
-          ):
-              rpf = os.path.join(rex_probe, rp_rel)
-              if os.path.isfile(rpf):
-                  rtxt = open(rpf, encoding="utf-8", errors="replace").read()
-                  fc3_log.append(f"\n=== ReXGlue 0.13.1 {rp_rel} ({len(rtxt)} bytes) ===\n{rtxt[:r_lim]}\n")
-          for rp_rel, r_kws in (
-              ("src/kernel/xboxkrnl/xboxkrnl_threading.cpp", ("KeSetCurrentStackPointers", "UpdateGuestStackPointers")),
-              ("src/xam/xam_net.cpp", ("XHttp", "NetDll_XHttp")),
-              ("src/kernel/xam/xam_forwards.cpp", ("XHttp",)),
-          ):
-              rpf = os.path.join(rex_probe, rp_rel)
-              if not os.path.isfile(rpf):
-                  continue
-              rlns = open(rpf, encoding="utf-8", errors="replace").read().splitlines()
-              rhits = []
-              rseen = set()
-              for li, ln in enumerate(rlns):
-                  if any(k in ln for k in r_kws):
-                      for ki in range(max(0, li - 2), min(len(rlns), li + 20)):
-                          if ki not in rseen:
-                              rseen.add(ki)
-                              rhits.append(f"  L{ki+1}: {rlns[ki]}")
-                      if len(rhits) > 80:
-                          break
-              if rhits:
-                  fc3_log.append(f"\n=== ReXGlue 0.13.1 {rp_rel} ({r_kws}) ===\n" + "\n".join(rhits) + "\n")
-
-          # Дамп всех сгенерированных fiber-функций FC3 (`sub_8362B6A8`, `sub_8362B2B0`..`sub_8362B310`, и ХВОСТ `sub_8363CE50`!)
-          for probe_addr in ("8362B6A8", "8362B2C0", "8362B2D0", "8362B2E0", "8362B2F0", "8362B300"):
-              p_re = re.compile(rf'(?m)^[ \t]*(?:(?:DEFINE_REX_FUNC|PPC_FUNC_IMPL|REX_FUNC|REX_PPC_FUNC)\s*\(\s*(?:__imp__)?|(?:extern\s+"C"\s+)?void\s+)sub_{probe_addr}\b', re.I)
-              for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
-                  ctxt = open(cf, encoding="utf-8", errors="ignore").read()
-                  mp = p_re.search(ctxt)
-                  if mp:
-                      snippet = ctxt[mp.start():mp.start() + 2500]
-                      fc3_log.append(f"\n=== FC3 generated sub_{probe_addr} ({os.path.basename(cf)}) ===\n{snippet}\n")
-                      break
-
-          with open("build_logs/codegen.log", "w", encoding="utf-8") as f:
-              f.write(f"Return code: {res.returncode}\n=== STDOUT ===\n{res.stdout}\n=== STDERR ===\n{res.stderr}\n")
-
-          # 4. Автодетект сгенерированных файлов в local/generated/default/ (*_init.h, *_pch.h, внешние хуки)
-          gen_files = sorted(os.listdir(gen_dir))
-          init_hdr = next((f for f in gen_files if f.endswith("_init.h")), None)
-          pch_hdr = next((f for f in gen_files if f.endswith("_pch.h")), None)
-          cpp_count = sum(1 for f in gen_files if f.endswith(".cpp"))
-          assert init_hdr, f"No *_init.h found in {gen_dir}: {gen_files[:20]}"
-          fc3_log.append(f"[OK] Codegen produced {cpp_count} .cpp files, init={init_hdr}, pch={pch_hdr}\n")
-          audit.append(f"[OK] FC3 ReXGlue 0.13.1 codegen: {cpp_count} .cpp files (init={init_hdr}, pch={pch_hdr})")
-
-          # Автодетект любых extern void <Hook>(...) из сгенерированных .cpp (0 шансов на Undefined symbol!)
-          extra_hooks = []
-          seen_hooks = set()
-          for cf in sorted(glob.glob(os.path.join(gen_dir, "*.cpp"))):
-              ctxt = open(cf, encoding="utf-8", errors="ignore").read()
-              for mh in re.finditer(r'(?m)^extern\s+(void\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\))\s*;', ctxt):
-                  sig = mh.group(1).strip()
-                  if sig not in seen_hooks and not re.search(r'\b(?:__imp__|sub_[0-9A-Fa-f]+)\b', sig):
-                      seen_hooks.add(sig)
-                      extra_hooks.append(sig)
-          fc3_log.append(f"[HOOKS] Auto-detected {len(extra_hooks)} external midasm hook(s): {extra_hooks}\n")
-
-          # 4b. Пост-обработка сгенерированных fc3_recomp.*.cpp:
-          #     Лечит известный баг ReXGlue 0.13.1, когда условный PPC-переход (`if (!ctx.cr6.gt) goto loc_83494058;`)
-          #     уходит за границу функции (tail-call в другую sub_XXXXXXXX или общий эпилог) и даёт "use of undeclared label".
-          recomp_cpps = sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp")))
-          defined_funcs = {}   # ADDR_UPPER -> exact sub_XXXXXXXX name
-          declared_in_hdr = set()
-          call_args_str = "ctx, base"
-          func_def_macro_sample = None
-
-          for hf in sorted(glob.glob(os.path.join(gen_dir, "*.h"))):
-              htxt = open(hf, encoding="utf-8", errors="ignore").read()
-              for m_hd in re.finditer(r'\b(sub_[0-9A-Fa-f]{8})\b', htxt):
-                  declared_in_hdr.add(m_hd.group(1).upper())
-
-          def_pat_macro = re.compile(r'(?m)^[ \t]*(?:DEFINE_REX_FUNC|PPC_FUNC_IMPL|REX_FUNC|REX_PPC_FUNC)\s*\(\s*(?:__imp__)?(sub_([0-9A-Fa-f]{8}))\s*\)')
-          def_pat_void = re.compile(r'(?m)^[ \t]*(?:extern\s+"C"\s+)?void\s+(sub_([0-9A-Fa-f]{8}))\s*\(')
-          call_sample_pat = re.compile(r'\bsub_[0-9A-Fa-f]{8}\s*\(([^;()\n]+)\)\s*;')
-
-          for cf in recomp_cpps:
-              ctxt = open(cf, encoding="utf-8", errors="ignore").read()
-              for m_df in def_pat_macro.finditer(ctxt):
-                  defined_funcs[m_df.group(2).upper()] = m_df.group(1)
-                  if func_def_macro_sample is None:
-                      func_def_macro_sample = m_df.group(0).strip()
-              for m_df in def_pat_void.finditer(ctxt):
-                  defined_funcs[m_df.group(2).upper()] = m_df.group(1)
-              if call_args_str == "ctx, base":
-                  m_cs = call_sample_pat.search(ctxt)
-                  if m_cs:
-                      cand_args = m_cs.group(1).strip()
-                      if "ctx" in cand_args and "base" in cand_args:
-                          call_args_str = cand_args
-
-          fc3_log.append(f"[SANITIZER] Indexed {len(defined_funcs)} defined sub_* functions across {len(recomp_cpps)} files (call_args='{call_args_str}')\n")
 
           def split_top_level_chunks(src_txt):
               # Быстрое и точное разбиение файла на функции по глубине скобок {} с учётом строк и комментариев
@@ -1095,82 +500,767 @@ jobs:
                   chunks.append("".join(cur))
               return chunks
 
-          lbl_decl_pat = re.compile(r'(?m)^[ \t]*(loc_[0-9A-Fa-f]+)\s*:')
-          goto_pat = re.compile(r'\bgoto\s+(loc_([0-9A-Fa-f]+))\s*;')
-          sub_call_pat = re.compile(r'\b(sub_([0-9A-Fa-f]{8}))\s*\(')
-
-          fix_stats = [0, 0]  # [tailcalls, fallbacks]
-          fixed_files = 0
-          missing_sub_calls = {}  # ADDR_UPPER -> exact_name
-
-          for cf in recomp_cpps:
-              ctxt = open(cf, encoding="utf-8", errors="replace").read()
-              # Проверяем неопределённые вызовы sub_XXXXXXXX только если индекс функций успешно собран (защита от дубликатов на линковке)
-              if defined_funcs:
-                  for m_sc in sub_call_pat.finditer(ctxt):
-                      addr_u = m_sc.group(2).upper()
-                      if addr_u not in defined_funcs:
-                          missing_sub_calls[addr_u] = m_sc.group(1)
-
-              if "goto loc_" not in ctxt:
-                  continue
-              chunks = split_top_level_chunks(ctxt)
-              file_changed = False
-              extra_fwd_decls = []
-              new_chunks = []
-
-              for ch in chunks:
-                  if "goto loc_" not in ch:
-                      new_chunks.append(ch)
-                      continue
-                  declared_lbls = set(lbl_decl_pat.findall(ch))
-                  used_gotos = list(goto_pat.finditer(ch))
-                  undeclared = {m.group(1): m.group(2).upper() for m in used_gotos if m.group(1) not in declared_lbls}
-                  if not undeclared:
-                      new_chunks.append(ch)
-                      continue
-
-                  file_changed = True
-                  def repl_goto(m):
-                      lbl = m.group(1)
-                      if lbl not in undeclared:
-                          return m.group(0)
-                      addr_u = undeclared[lbl]
-                      if addr_u in defined_funcs:
-                          sub_nm = defined_funcs[addr_u]
-                          if sub_nm.upper() not in declared_in_hdr:
-                              extra_fwd_decls.append(f"extern void {sub_nm}(PPCContext& ctx, uint8_t* base);")
-                          fix_stats[0] += 1
-                          fc3_log.append(f"  [FIX-TAILCALL] {os.path.basename(cf)}: goto {lbl}; -> {{ {sub_nm}({call_args_str}); return; }}\n")
-                          return f"{{ {sub_nm}({call_args_str}); return; }}"
-                      else:
-                          fix_stats[1] += 1
-                          fc3_log.append(f"  [FIX-FALLBACK] {os.path.basename(cf)}: goto {lbl}; -> {{ return; }} (0x{addr_u} not a function entry)\n")
-                          return f"{{ /* unresolved cross-fn branch to {lbl} */ return; }}"
-
-                  new_chunks.append(goto_pat.sub(repl_goto, ch))
-
-              if file_changed:
-                  out_txt = "".join(new_chunks)
-                  if extra_fwd_decls:
-                      decls_block = "\n".join(sorted(set(extra_fwd_decls))) + "\n"
-                      m_inc = re.search(r'(?m)^#include\s+.*$', out_txt)
-                      if m_inc:
-                          out_txt = out_txt[:m_inc.end()] + "\n" + decls_block + out_txt[m_inc.end():]
-                      else:
-                          out_txt = decls_block + out_txt
-                  with open(cf, "w", encoding="utf-8") as f:
-                      f.write(out_txt)
-                  fixed_files += 1
-
-          audit.append(
-              f"[SANITIZER] Fixed {fix_stats[0]} cross-fn tail-call(s) + {fix_stats[1]} fallback(s) "
-              f"in {fixed_files} file(s); undefined sub_* calls: {len(missing_sub_calls)}"
+          build_mode = os.environ.get("BUILD_MODE", "full_ipa")
+          gen_dir = os.path.join(fc3_dir, "local/generated/default")
+          raw_gen_dir = os.path.join(fc3_dir, "local/generated_raw")
+          use_cached_codegen = (
+              build_mode != "audit_only_1min"
+              and os.environ.get("CODEGEN_CACHE_HIT") == "true"
+              and os.path.isdir(raw_gen_dir)
+              and any(fn.endswith("_init.h") for fn in os.listdir(raw_gen_dir))
           )
-          fc3_log.append(
-              f"[SANITIZER] Summary: tailcalls={fix_stats[0]}, fallbacks={fix_stats[1]}, "
-              f"files={fixed_files}, missing_subs={sorted(missing_sub_calls.values())}\n"
-          )
+
+          if use_cached_codegen:
+              if os.path.isdir(gen_dir):
+                  shutil.rmtree(gen_dir)
+              shutil.copytree(raw_gen_dir, gen_dir)
+              meta_p = os.path.join(gen_dir, "_fc3_meta.json")
+              meta = json.load(open(meta_p, encoding="utf-8")) if os.path.isfile(meta_p) else {}
+              if os.path.isfile(meta_p):
+                  os.remove(meta_p)
+              gen_files = sorted(os.listdir(gen_dir))
+              init_hdr = meta.get("init_hdr") or next((f for f in gen_files if f.endswith("_init.h")), None)
+              pch_hdr = meta.get("pch_hdr") or next((f for f in gen_files if f.endswith("_pch.h")), None)
+              extra_hooks = meta.get("extra_hooks", [])
+              missing_sub_calls = meta.get("missing_sub_calls", {})
+              recomp_cpps = sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp")))
+              cpp_count = sum(1 for f in gen_files if f.endswith(".cpp"))
+              assert init_hdr, f"No *_init.h found in cached {gen_dir}"
+              with open("build_logs/codegen.log", "w", encoding="utf-8") as f:
+                  f.write(f"[CACHE-HIT] Restored {cpp_count} sanitized .cpp files from fc3-codegen-raw-v1 (0 sec codegen!)\n")
+              audit.append(f"[CODEGEN-CACHE] HIT! Restored {cpp_count} sanitized .cpp files in <1s (init={init_hdr}, pch={pch_hdr})")
+              fc3_log.append(f"[CODEGEN-CACHE] HIT! Skipped rexglue codegen + sanitizer ({cpp_count} .cpp files)\n")
+          else:
+              # Инвентаризация F-Cry3-NX и локального config/ для прозрачной диагностики
+              fc3_log.append("=== Local repo config/ inventory ===\n")
+              for cand_root in ("config", "."):
+                  if os.path.isdir(cand_root):
+                      for fn in sorted(os.listdir(cand_root)):
+                          if fn.endswith(".toml"):
+                              fc3_log.append(f"  {os.path.join(cand_root, fn)}\n")
+              if os.path.isdir(os.path.join(nx_dir, "app")):
+                  fc3_log.append("=== plv890/F-Cry3-NX app/ inventory ===\n")
+                  for dp, dn, fns in os.walk(os.path.join(nx_dir, "app")):
+                      dn[:] = [d for d in dn if d not in (".git", "deko", "me")]
+                      for fn in sorted(fns):
+                          if fn.endswith((".toml", ".cpp", ".h")) or fn == "CMakeLists.txt":
+                              fc3_log.append("  " + os.path.relpath(os.path.join(dp, fn), nx_dir) + "\n")
+
+              # 2. Строим чистый ReXGlue 0.13.1 манифест для Far Cry 3:
+              #    Приоритет 1: локальный config/fc3_tu5.toml (если пользователь положил свой под 003B8D49)
+              #    Приоритет 2: чистый ReXGlue 0.13.1 манифест без адресов Росомахи (setjmp/longjmp вырезаны!) и без адресов чужого диска 6F6EAD36
+              def build_clean_fc3_manifest(tu5_name):
+                  lines = [
+                      'template_dir = "templates"',
+                      '',
+                      '[project]',
+                      'name = "fc3"',
+                      'sdk_version = "0.13.1"',
+                      'game_root = "input"',
+                      '',
+                      '[entrypoint]',
+                      'file_path = "input/default.xex"',
+                      'out_directory_path = "generated/default"',
+                  ]
+                  if tu5_name and tu5_name.lower().endswith(".xexp"):
+                      lines.append(f'patch_file_path = "input/{tu5_name}"')
+                  return "\n".join(lines) + "\n"
+
+              manifest_candidates = []
+              for p in ("config/fc3_tu5.toml", "config/fc3_manifest.toml", "fc3_tu5.toml", "fc3_manifest.toml"):
+                  if os.path.isfile(p):
+                      manifest_candidates.append(p)
+              for p in sorted(glob.glob("config/*.toml") + glob.glob("*.toml")):
+                  if p not in manifest_candidates:
+                      manifest_candidates.append(p)
+
+              chosen_manifest = None
+              for cand in manifest_candidates:
+                  txt = open(cand, encoding="utf-8", errors="ignore").read()
+                  if any(k in txt for k in ("file_path", "default.xex", "project_name", "midasm_hook", "functions", "[entrypoint]")):
+                      chosen_manifest = cand
+                      break
+
+              manifest_dst = os.path.join(fc3_dir, "local/fc3_manifest.toml")
+              tu5_file = os.environ.get("FC3_TU5_FILE", "").strip()
+              if chosen_manifest:
+                  raw_m = open(chosen_manifest, encoding="utf-8", errors="replace").read()
+                  fc3_log.append(f"\n=== Selected local FC3 manifest: {chosen_manifest} ({len(raw_m)} bytes) ===\n")
+                  fc3_log.append("\n".join(raw_m.splitlines()[:60]) + "\n")
+                  # Копируем соседние .toml (например overrides.toml), если они лежат рядом с локальным манифестом
+                  cand_dir = os.path.dirname(chosen_manifest) or "."
+                  for sib in glob.glob(os.path.join(cand_dir, "*.toml")):
+                      if os.path.abspath(sib) != os.path.abspath(chosen_manifest):
+                          shutil.copy2(sib, os.path.join(fc3_dir, "local", os.path.basename(sib)))
+                  m_patched = raw_m
+                  m_patched = re.sub(r'(?m)^(\s*file_path\s*=\s*)"[^"]*"', r'\1"input/default.xex"', m_patched)
+                  m_patched = re.sub(r'(?m)^(\s*out_directory_path\s*=\s*)"[^"]*"', r'\1"generated/default"', m_patched)
+                  m_patched = re.sub(r'(?m)^(\s*game_root\s*=\s*)"[^"]*"', r'\1"input"', m_patched)
+                  if "template_dir" not in m_patched:
+                      m_patched = 'template_dir = "templates"\n' + m_patched
+                  if tu5_file and tu5_file.lower().endswith(".xexp"):
+                      if re.search(r'(?m)^\s*patch_file_path\s*=', m_patched):
+                          m_patched = re.sub(r'(?m)^(\s*patch_file_path\s*=\s*)"[^"]*"', rf'\1"input/{tu5_file}"', m_patched)
+                      else:
+                          m_patched = re.sub(r'(?m)^(\s*file_path\s*=\s*"input/default\.xex"\s*)$', rf'\1\npatch_file_path = "input/{tu5_file}"', m_patched, count=1)
+                  with open(manifest_dst, "w", encoding="utf-8") as f:
+                      f.write(m_patched)
+                  audit.append(f"[MANIFEST] Adapted local FC3 manifest from {chosen_manifest}")
+              else:
+                  with open(manifest_dst, "w", encoding="utf-8") as f:
+                      f.write(build_clean_fc3_manifest(tu5_file))
+                  audit.append("[MANIFEST] Generated clean ReXGlue 0.13.1 FC3 manifest (name=fc3, zero Wolverine setjmp/longjmp addresses)")
+
+              # 2b. Подготавливаем очищенный overrides_nx.toml из F-Cry3-NX/app/overrides.toml
+              #     (подтверждено по fc3_audit.log: адреса 0x83615650, 0x83615920, 0x8362B300, 0x8363CE50, 0x83493B70, 0x8237E408
+              #     совпадают 1-в-1 на образе 003B8D49! Вырезаем только [[midasm_hook]], чтобы не тащить Switch-хуки.)
+              detected_table_hdrs = []
+              nx_ovr = os.path.join(nx_dir, "app/overrides.toml")
+              nx_ovr_dst = os.path.join(fc3_dir, "local/overrides_nx.toml")
+              has_nx_ovr = False
+              if os.path.isfile(nx_ovr):
+                  ovr_txt = open(nx_ovr, encoding="utf-8", errors="replace").read()
+                  for m_th in re.finditer(r'(?m)^\[([A-Za-z0-9_.-]*functions[A-Za-z0-9_.-]*)\]\s*$', ovr_txt):
+                      hdr_nm = m_th.group(1)
+                      if hdr_nm not in detected_table_hdrs:
+                          detected_table_hdrs.append(hdr_nm)
+                  # Фильтруем секции [[*midasm_hook*]] (если есть), оставляя setjmp/longjmp, [functions], switch_tables и др.
+                  clean_ovr_lines = []
+                  skip_section = False
+                  skipped_hooks = 0
+                  for raw_ln in ovr_txt.splitlines():
+                      s_ln = raw_ln.strip()
+                      if s_ln.startswith("[[") and s_ln.endswith("]]"):
+                          if "midasm_hook" in s_ln.lower():
+                              skip_section = True
+                              skipped_hooks += 1
+                              continue
+                          skip_section = False
+                      elif s_ln.startswith("[") and not s_ln.startswith("[[") and s_ln.endswith("]"):
+                          skip_section = False
+                      if not skip_section:
+                          clean_ovr_lines.append(raw_ln)
+                  with open(nx_ovr_dst, "w", encoding="utf-8") as f:
+                      f.write("\n".join(clean_ovr_lines) + "\n")
+                  has_nx_ovr = True
+                  fc3_log.append(f"[NX-OVERRIDES] Prepared overrides_nx.toml ({len(clean_ovr_lines)} lines, stripped {skipped_hooks} midasm_hook block(s))\n")
+
+              # 3. Запускаем ReXGlue 0.13.1 codegen:
+              #    Сначала транзакционно пробуем полный overrides_nx.toml (через includes = ["overrides_nx.toml"] в [entrypoint]),
+              #    при любом отказе мгновенно откатываемся на чистый манифест + авто-резолвер!
+              rexglue_bin = os.environ["REXGLUE_BIN"]
+              local_dir = os.path.join(fc3_dir, "local")
+              gen_dir = os.path.join(fc3_dir, "local/generated/default")
+
+              def run_codegen():
+                  return subprocess.run([rexglue_bin, "codegen", "fc3_manifest.toml"],
+                                        cwd=local_dir, capture_output=True, text=True)
+
+              def parse_unresolved(stderr_txt):
+                  found = []
+                  seen_u = set()
+                  for mu in re.finditer(r'Unresolved\s+(?:function|(?:b|bl|branch|call)\s+target)\s+0x([0-9A-Fa-f]{8})(?:\s+from\s+0x([0-9A-Fa-f]{8}))?', stderr_txt):
+                      tgt = int(mu.group(1), 16)
+                      if tgt not in seen_u:
+                          seen_u.add(tgt)
+                          found.append(tgt)
+                  return found
+
+              def collect_defined_sub_addrs():
+                  addrs = []
+                  pat_s = re.compile(r'(?m)^[ \t]*(?:(?:DEFINE_REX_FUNC|PPC_FUNC_IMPL|REX_FUNC|REX_PPC_FUNC)\s*\(\s*(?:__imp__)?|(?:extern\s+"C"\s+)?void\s+)sub_([0-9A-Fa-f]{8})\b')
+                  if os.path.isdir(gen_dir):
+                      for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
+                          ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                          for ms in pat_s.finditer(ctxt):
+                              addrs.append(int(ms.group(1), 16))
+                  return sorted(set(addrs))
+
+              def append_manifest_functions(base_toml, table_hdr, func_entries):
+                  entry_lines = [f"0x{addr_i:08X} = {rhs}" for addr_i, rhs in sorted(func_entries.items())]
+                  m_exist = re.search(rf'(?m)^\[{re.escape(table_hdr)}\]\s*$', base_toml)
+                  if m_exist:
+                      return base_toml[:m_exist.end()] + "\n" + "\n".join(entry_lines) + base_toml[m_exist.end():]
+                  return "\n".join([base_toml.rstrip(), "", f"[{table_hdr}]"] + entry_lines) + "\n"
+
+              nx_ovr_applied = False
+              if not chosen_manifest and has_nx_ovr:
+                  clean_m = build_clean_fc3_manifest(tu5_file)
+                  m_ep0 = re.search(r'(?m)^\[entrypoint\]\s*$', clean_m)
+                  if m_ep0:
+                      nx_m = clean_m[:m_ep0.end()] + '\nincludes = ["overrides_nx.toml"]' + clean_m[m_ep0.end():]
+                      with open(manifest_dst, "w", encoding="utf-8") as f:
+                          f.write(nx_m)
+                      res = run_codegen()
+                      if res.returncode == 0:
+                          nx_ovr_applied = True
+                          audit.append("[NX-OVERRIDES] Applied full F-Cry3-NX overrides.toml (setjmp/longjmp + vtable/CRT pointers + gaps + 0x83493B70 split)")
+                          fc3_log.append(f"[NX-OVERRIDES] ReXGlue 0.13.1 accepted overrides_nx.toml cleanly (unresolved={[hex(x) for x in parse_unresolved(res.stderr)]})\n")
+                      else:
+                          err_tail = res.stderr.strip().splitlines()[-6:]
+                          fc3_log.append(f"[NX-OVERRIDES] Rejected overrides_nx.toml (rc={res.returncode}):\n" + "\n".join(err_tail) + "\n")
+                          fc3_log.append("[NX-OVERRIDES] Falling back to clean manifest + auto-resolver...\n")
+                          with open(manifest_dst, "w", encoding="utf-8") as f:
+                              f.write(clean_m)
+                          res = run_codegen()
+                  else:
+                      res = run_codegen()
+              else:
+                  res = run_codegen()
+                  if res.returncode != 0 and chosen_manifest:
+                      fc3_log.append(f"[WARN] codegen with {chosen_manifest} failed (rc={res.returncode}):\n{res.stderr[-2000:]}\n")
+                      fc3_log.append("[FALLBACK] Retrying codegen with clean ReXGlue 0.13.1 FC3 manifest (name=fc3)...\n")
+                      with open(manifest_dst, "w", encoding="utf-8") as f:
+                          f.write(build_clean_fc3_manifest(tu5_file))
+                      res = run_codegen()
+
+              base_manifest_txt = open(manifest_dst, encoding="utf-8").read()
+              last_manifest_on_disk = base_manifest_txt
+              unresolved = parse_unresolved(res.stderr) if res.returncode == 0 else []
+              resolved_entries = {}
+              active_table_hdr = None
+
+              # Итеративно резолвим все Unresolved function (напр. 0x8363CE50), чтобы не падать с SIGABRT в рантайме!
+              for round_idx in range(1, 5):
+                  if res.returncode != 0 or not unresolved:
+                      break
+                  fc3_log.append(f"[RESOLVER] Round {round_idx}: found {len(unresolved)} unresolved target(s): {[hex(x) for x in unresolved]}\n")
+                  known_addrs = collect_defined_sub_addrs()
+
+                  split_entries = {}
+                  plain_entries = {}
+                  for tgt in unresolved:
+                      plain_entries[tgt] = "{}"
+                      split_entries[tgt] = "{}"
+                      prev_cands = [a for a in known_addrs if a < tgt]
+                      if prev_cands:
+                          prev_a = prev_cands[-1]
+                          diff = tgt - prev_a
+                          if 4 <= diff <= 0x20000:
+                              split_entries[prev_a] = f"{{ size = 0x{diff:X} }}"
+                              fc3_log.append(f"[RESOLVER] Candidate split for 0x{tgt:08X}: prev sub_0x{prev_a:08X} (size=0x{diff:X})\n")
+
+                  if active_table_hdr:
+                      table_candidates = [active_table_hdr]
+                  else:
+                      table_candidates = []
+                      for th in (["entrypoint.functions", "functions"] + detected_table_hdrs):
+                          if th not in table_candidates:
+                              table_candidates.append(th)
+
+                  attempt_plans = []
+                  for th in table_candidates:
+                      merged_plain = dict(resolved_entries)
+                      merged_plain.update(plain_entries)
+                      attempt_plans.append((f"{th}/plain", th, merged_plain))
+                      if split_entries != plain_entries:
+                          merged_split = dict(resolved_entries)
+                          merged_split.update(split_entries)
+                          attempt_plans.append((f"{th}/split", th, merged_split))
+
+                  round_improved = False
+                  best_res = res
+                  best_manifest = open(manifest_dst, encoding="utf-8").read()
+                  best_unresolved = unresolved
+
+                  for plan_name, th, entries_map in attempt_plans:
+                      cand_toml = append_manifest_functions(base_manifest_txt, th, entries_map)
+                      with open(manifest_dst, "w", encoding="utf-8") as f:
+                          f.write(cand_toml)
+                      try_res = run_codegen()
+                      last_manifest_on_disk = cand_toml
+                      if try_res.returncode == 0:
+                          new_unres = parse_unresolved(try_res.stderr)
+                          fc3_log.append(f"[RESOLVER] Plan {plan_name}: rc=0, remaining unresolved={[hex(x) for x in new_unres]}\n")
+                          if len(new_unres) < len(best_unresolved) or (set(unresolved) - set(new_unres)):
+                              best_res = try_res
+                              best_manifest = cand_toml
+                              best_unresolved = new_unres
+                              resolved_entries = dict(entries_map)
+                              active_table_hdr = th
+                              round_improved = True
+                              if not new_unres:
+                                  break
+                      else:
+                          err_tail = try_res.stderr.strip().splitlines()[-3:]
+                          fc3_log.append(f"[RESOLVER] Plan {plan_name}: rc={try_res.returncode} ({' | '.join(err_tail)})\n")
+
+                  with open(manifest_dst, "w", encoding="utf-8") as f:
+                      f.write(best_manifest)
+                  # Гарантируем, что файлы в generated/default/ на диске 100% соответствуют best_manifest!
+                  if best_manifest != last_manifest_on_disk:
+                      best_res = run_codegen()
+                      last_manifest_on_disk = best_manifest
+                  if not round_improved:
+                      res = best_res
+                      fc3_log.append(f"[RESOLVER] Could not eliminate remaining unresolved via manifest: {[hex(x) for x in best_unresolved]}\n")
+                      break
+                  res = best_res
+                  unresolved = best_unresolved
+
+              # Диагностика контекста вокруг 0x8362B300 / любых оставшихся Unresolved вызовов в сгенерированных .cpp
+              if res.returncode == 0 and unresolved:
+                  for tgt in unresolved:
+                      hex_s = f"{tgt:08X}"
+                      for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
+                          ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                          if hex_s.lower() in ctxt.lower():
+                              clines = ctxt.splitlines()
+                              for li, ln in enumerate(clines):
+                                  if hex_s.lower() in ln.lower():
+                                      fc3_log.append(f"[UNRESOLVED-CTX] {os.path.basename(cf)}:{li+1}:\n" + "\n".join(clines[max(0, li-6):min(len(clines), li+7)]) + "\n---\n")
+                                      break
+                              break
+
+              with open("build_logs/codegen.log", "w", encoding="utf-8") as f:
+                  f.write(f"Return code: {res.returncode}\n=== STDOUT ===\n{res.stdout}\n=== STDERR ===\n{res.stderr}\n")
+              print(res.stderr[-2500:])
+              if res.returncode != 0:
+                  with open("build_logs/fc3_audit.log", "w", encoding="utf-8") as f:
+                      f.write("".join(fc3_log))
+                  raise SystemExit(f"rexglue codegen failed for Far Cry 3 with code {res.returncode}")
+              if unresolved:
+                  audit.append(f"[WARN] Remaining unresolved codegen target(s): {[hex(x) for x in unresolved]}")
+                  with open("build_logs/fc3_audit.log", "w", encoding="utf-8") as f:
+                      f.write("\n".join(audit) + "\n\n" + "".join(fc3_log))
+                  raise SystemExit(f"Unresolved runtime call target(s) still present after auto-resolver: {[hex(x) for x in unresolved]} — aborting early before 6-min C++ build!")
+              if resolved_entries:
+                  audit.append(f"[RESOLVER] Auto-resolved ALL missing FC3 functions via [{active_table_hdr}]: {[hex(k) for k in sorted(resolved_entries)]}")
+
+              # 3b. Автодетект setjmp_address и longjmp_address в default.xex (Media ID 003B8D49) по сигнатуре CRT
+              #     Учитываем И PPC-комментарии ReXGlue 0.13.1 (`// stfd`, `// std`, `// lfd`, `// ld`), И C++ вызовы памяти,
+              #     плюс проверяем наличие 20-байтного стаба перед setjmp (как 0x83615650 -> 0x83615664 в Far Cry 3!).
+              def detect_crt_setjmp_longjmp():
+                  pat_fn_hdr = re.compile(r'(?m)^[ \t]*(?:[A-Z0-9_]*FUNC[A-Z0-9_]*\s*\(\s*(?:__imp__)?|(?:extern\s+"C"\s+)?void\s+)(sub_([0-9A-Fa-f]{8}))\b')
+                  pat_ppc_st = re.compile(r'//\s*(?:stfd|std|stvx|stw)\b')
+                  pat_ppc_ld = re.compile(r'//\s*(?:lfd|ld|lvx|lwz)\b')
+                  pat_reg_assign = re.compile(r'\bctx\.(?:r1[3-9]|r2[0-9]|r3[01]|f1[4-9]|f2[0-9]|f3[01])\.(?:u64|s64|f64)\s*=')
+                  setjmp_cands = []
+                  longjmp_cands = []
+                  all_funcs_map = {}  # addr -> (fname, body)
+                  for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
+                      ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                      matches = list(pat_fn_hdr.finditer(ctxt))
+                      for idx_m, mm in enumerate(matches):
+                          addr_i = int(mm.group(2), 16)
+                          b_start = mm.start()
+                          b_end = matches[idx_m + 1].start() if idx_m + 1 < len(matches) else len(ctxt)
+                          body = ctxt[b_start:b_end]
+                          if 0x83600000 <= addr_i <= 0x83640000:
+                              all_funcs_map[addr_i] = (os.path.basename(cf), body)
+                          has_f = ("f14" in body and "f20" in body and "f31" in body)
+                          has_r = ("r14" in body and "r20" in body and "r31" in body)
+                          if not (has_f and has_r):
+                              continue
+                          st_cnt = (
+                              body.count("PPC_STORE_U64") + body.count("STORE_U64")
+                              + body.count("store_and_swap") + len(pat_ppc_st.findall(body))
+                          )
+                          ld_cnt = (
+                              body.count("PPC_LOAD_U64") + body.count("LOAD_U64")
+                              + body.count("load_and_swap") + len(pat_ppc_ld.findall(body))
+                          )
+                          assign_cnt = len(pat_reg_assign.findall(body))
+                          has_vmx = ("stvx" in body or "lvx" in body or "STORE_U128" in body or "LOAD_U128" in body or "ctx.v14" in body)
+                          if (st_cnt >= 16 and st_cnt > ld_cnt * 2) or (st_cnt >= 16 and assign_cnt <= 4):
+                              setjmp_cands.append((addr_i, st_cnt, ld_cnt, assign_cnt, has_vmx, os.path.basename(cf)))
+                          elif (ld_cnt >= 16 and ld_cnt > st_cnt * 2) or (assign_cnt >= 18):
+                              longjmp_cands.append((addr_i, st_cnt, ld_cnt, assign_cnt, has_vmx, os.path.basename(cf)))
+                  # Приоритет: ближайшая пара (setjmp < longjmp в пределах 0x8000 байт), особенно рядом с 0x83615xxx
+                  best_pair = None
+                  best_score = (1 << 30, 1 << 30)
+                  for sa, st_s, _, _, vmx_s, _ in setjmp_cands:
+                      for la, _, ld_l, _, vmx_l, _ in longjmp_cands:
+                          if 0 < (la - sa) <= 0x8000:
+                              near_ref = abs(sa - 0x83615650)
+                              vmx_pen = 0 if (vmx_s and vmx_l) else 1
+                              score = (vmx_pen, near_ref + (la - sa))
+                              if score < best_score:
+                                  best_score = score
+                                  best_pair = (sa, la)
+                  if not best_pair and setjmp_cands and longjmp_cands:
+                      best_pair = (setjmp_cands[0][0], longjmp_cands[0][0])
+                  # Проверяем: если прямо перед setjmp-saver (в пределах 0x10..0x24 байт) есть стаб (bnectr / mtctr / вызов saver),
+                  # регистрируем начало стаба (именно его вызывают все 9 call sites в Far Cry 3!)
+                  stub_note = ""
+                  if best_pair:
+                      sa, la = best_pair
+                      for prev_a in sorted(all_funcs_map.keys(), reverse=True):
+                          if 0x0C <= (sa - prev_a) <= 0x24:
+                              p_body = all_funcs_map[prev_a][1]
+                              p_lines_cnt = sum(1 for _l in p_body.splitlines() if _l.strip())
+                              calls_saver = (f"sub_{sa:08X}" in p_body or f"sub_{sa:08x}" in p_body or f"loc_{sa:08X}" in p_body or f"loc_{sa:08x}" in p_body)
+                              is_crt_stub = ("bnectr" in p_body and "mtctr" in p_body and p_lines_cnt <= 30)
+                              if p_lines_cnt <= 35 and (calls_saver or is_crt_stub):
+                                  stub_note = f"promoted setjmp saver 0x{sa:08X} -> stub 0x{prev_a:08X}"
+                                  best_pair = (prev_a, la)
+                                  break
+                  return best_pair, setjmp_cands, longjmp_cands, stub_note, all_funcs_map
+
+              cur_m_txt = open(manifest_dst, encoding="utf-8").read()
+              crt_funcs_near = {}
+              if not nx_ovr_applied and "setjmp_address" not in cur_m_txt and "longjmp_address" not in cur_m_txt:
+                  sj_pair, sj_cands, lj_cands, stub_note, crt_funcs_near = detect_crt_setjmp_longjmp()
+                  fc3_log.append(f"[CRT-SCAN] setjmp candidates: {[(hex(a), st, ld, asg, vmx, f) for a, st, ld, asg, vmx, f in sj_cands[:6]]}\n")
+                  fc3_log.append(f"[CRT-SCAN] longjmp candidates: {[(hex(a), st, ld, asg, vmx, f) for a, st, ld, asg, vmx, f in lj_cands[:6]]}\n")
+                  if stub_note:
+                      fc3_log.append(f"[CRT-SCAN] {stub_note}\n")
+                  if sj_pair:
+                      sa, la = sj_pair
+                      m_ep = re.search(r'(?m)^\[entrypoint\]\s*$', cur_m_txt)
+                      if m_ep:
+                          patched_sj_toml = (
+                              cur_m_txt[:m_ep.end()]
+                              + f"\nsetjmp_address = 0x{sa:08X}\nlongjmp_address = 0x{la:08X}"
+                              + cur_m_txt[m_ep.end():]
+                          )
+                          with open(manifest_dst, "w", encoding="utf-8") as f:
+                              f.write(patched_sj_toml)
+                          sj_res = run_codegen()
+                          sj_unres = parse_unresolved(sj_res.stderr) if sj_res.returncode == 0 else [1]
+                          if sj_res.returncode == 0 and not sj_unres:
+                              res = sj_res
+                              cur_m_txt = patched_sj_toml
+                              audit.append(f"[CRT-PATCH] Auto-configured setjmp=0x{sa:08X}, longjmp=0x{la:08X} in [entrypoint]")
+                              fc3_log.append(f"[CRT-PATCH] Re-ran codegen cleanly with setjmp=0x{sa:08X}, longjmp=0x{la:08X}\n")
+                          else:
+                              fc3_log.append(f"[CRT-WARN] setjmp/longjmp codegen rejected (rc={sj_res.returncode}, unres={sj_unres}) -> reverting\n")
+                              with open(manifest_dst, "w", encoding="utf-8") as f:
+                                  f.write(cur_m_txt)
+                              res = run_codegen()
+                  else:
+                      fc3_log.append("[CRT-SCAN] No setjmp/longjmp pair matched f14..f31+r14..r31 signature\n")
+                      # Дампим имена функций в окне 0x83615400..0x83615E00 для мгновенной ручной проверки
+                      near_sj = [f"0x{a:08X}@{crt_funcs_near[a][0]}" for a in sorted(crt_funcs_near) if 0x83615400 <= a <= 0x83615E00]
+                      fc3_log.append(f"[CRT-SCAN] Functions in 0x83615400..0x83615E00: {near_sj[:20]}\n")
+
+              # 3c. Точный фикс разрывов функций (напр. sub_83493B70 -> loc_83494058 в fc3_recomp.331.cpp):
+              #     Используем строгий regex определений (НЕ REX_CALL_INDIRECT_FUNC!), и если overrides_nx.toml не применился —
+              #     применяем проверенный разрез sub_83493B70 (end = 0x83493D58) + sub_83493D58 (end = 0x83494068).
+              def find_undeclared_goto_addrs():
+                  lbl_p = re.compile(r'(?m)^[ \t]*(loc_[0-9A-Fa-f]+)\s*:')
+                  gt_p = re.compile(r'\bgoto\s+(loc_([0-9A-Fa-f]{8}))\s*;')
+                  fn_p = re.compile(r'(?m)^[ \t]*(?:(?:DEFINE_REX_FUNC|PPC_FUNC_IMPL|REX_FUNC|REX_PPC_FUNC)\s*\(\s*(?:__imp__)?sub_[0-9A-Fa-f]{8}\s*\)|(?:extern\s+"C"\s+)?void\s+sub_[0-9A-Fa-f]{8}\s*\()')
+                  found_addrs = set()
+                  for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
+                      ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                      if "goto loc_" not in ctxt:
+                          continue
+                      ms = list(fn_p.finditer(ctxt))
+                      for i_m, mm in enumerate(ms):
+                          body = ctxt[mm.start():(ms[i_m + 1].start() if i_m + 1 < len(ms) else len(ctxt))]
+                          if "goto loc_" not in body:
+                              continue
+                          decl = set(lbl_p.findall(body))
+                          for mg in gt_p.finditer(body):
+                              if mg.group(1) not in decl:
+                                  found_addrs.add(int(mg.group(2), 16))
+                  return sorted(found_addrs)
+
+              gap_addrs = find_undeclared_goto_addrs()
+              if gap_addrs:
+                  fc3_log.append(f"[GAP-FIX] Detected {len(gap_addrs)} undeclared cross-fn goto target(s): {[hex(a) for a in gap_addrs[:20]]}\n")
+                  if len(gap_addrs) <= 32:
+                      gap_table = active_table_hdr or "entrypoint.functions"
+                      gap_entries = {}
+                      if 0x83494058 in gap_addrs or 0x83494048 in gap_addrs or 0x83494044 in gap_addrs:
+                          gap_entries[0x83493B70] = "{ end = 0x83493D58 }"
+                          gap_entries[0x83493D58] = "{ end = 0x83494068 }"
+                      for a in gap_addrs:
+                          if a not in (0x83494058, 0x83494048, 0x83494044) and f"0x{a:08X}" not in cur_m_txt and f"0x{a:08x}" not in cur_m_txt:
+                              gap_entries[a] = "{}"
+                      if gap_entries:
+                          cand_gap_toml = append_manifest_functions(cur_m_txt, gap_table, gap_entries)
+                          with open(manifest_dst, "w", encoding="utf-8") as f:
+                              f.write(cand_gap_toml)
+                          gap_res = run_codegen()
+                          gap_unres = parse_unresolved(gap_res.stderr) if gap_res.returncode == 0 else [1]
+                          after_gaps = find_undeclared_goto_addrs() if (gap_res.returncode == 0 and not gap_unres) else None
+                          if gap_res.returncode == 0 and not gap_unres and after_gaps is not None and len(after_gaps) < len(gap_addrs):
+                              res = gap_res
+                              cur_m_txt = cand_gap_toml
+                              audit.append(f"[GAP-FIX] Resolved gap(s) in [{gap_table}] ({len(gap_addrs)} -> {len(after_gaps)} remaining)")
+                              fc3_log.append(f"[GAP-FIX] ReXGlue accepted gap fix cleanly (remaining={[hex(a) for a in after_gaps]})\n")
+                          else:
+                              fc3_log.append(f"[GAP-WARN] Reverted gap fix (rc={gap_res.returncode}, unres={gap_unres}, after={after_gaps})\n")
+                              with open(manifest_dst, "w", encoding="utf-8") as f:
+                                  f.write(cur_m_txt)
+                              res = run_codegen()
+
+              if build_mode == "audit_only_1min":
+                  # 3d. Точечный аудит чёрного экрана (100% ответа за 1 прогон: F-Cry3-NX manifest/overrides/fibers/XHttp/AllocRange
+                  #     + ReXGlue 0.13.1 shim/threading.cpp, fiber_posix.cpp, xboxkrnl_threading.cpp + хвост sub_8363CE50)
+                  for full_rel, lim in (
+                      ("app/fc3_manifest.toml", 8000),
+                      ("app/src/fc3_app.h", 8000),
+                      ("sdk/src/kernel/crt/threading.cpp", 14000),
+                  ):
+                      efp = os.path.join(nx_dir, full_rel)
+                      if os.path.isfile(efp):
+                          etxt = open(efp, encoding="utf-8", errors="replace").read()
+                          fc3_log.append(f"\n=== F-Cry3-NX {full_rel} ({len(etxt)} bytes) ===\n{etxt[:lim]}\n")
+
+                  # Все нестандартные строки (не пустые `= { }`) из F-Cry3-NX/app/overrides.toml
+                  if os.path.isfile(nx_ovr):
+                      ovr_lines = open(nx_ovr, encoding="utf-8", errors="replace").read().splitlines()
+                      spec_ovr = [
+                          f"L{li+1}: {ln}" for li, ln in enumerate(ovr_lines)
+                          if ln.strip() and not ln.strip().startswith("#")
+                          and not re.match(r'^"0x[0-9A-Fa-f]{8}"\s*=\s*\{\s*\}(?:\s*#.*)?$', ln.strip())
+                      ]
+                      fc3_log.append(f"\n=== F-Cry3-NX app/overrides.toml NON-TRIVIAL entries ({len(spec_ovr)} lines) ===\n" + "\n".join(spec_ovr[:200]) + "\n")
+
+                  # Поиск XHttp / Fiber / AllocRange / VdSwap / NetDll в F-Cry3-NX/sdk/src
+                  for rel_f, kws in (
+                      ("sdk/src/kernel/xam/xam_net.cpp", ("xhttp", "http", "wsastartup")),
+                      ("sdk/src/codegen/sig_scanner.cpp", ("fiber", "setjmp", "longjmp", "rexcrt_")),
+                      ("sdk/src/kernel/xboxkrnl/xboxkrnl_memory.cpp", ("allocrange", "0x1901", "min_addr_range")),
+                      ("sdk/src/kernel/xboxkrnl/xboxkrnl_video.cpp", ("fc3", "vdswap", "waitforvblank", "vblank")),
+                      ("sdk/src/kernel/xam/xam_user.cpp", ("fc3", "signin", "profile", "xamuser")),
+                  ):
+                      fp_k = os.path.join(nx_dir, rel_f)
+                      if not os.path.isfile(fp_k):
+                          continue
+                      lns_k = open(fp_k, encoding="utf-8", errors="replace").read().splitlines()
+                      matched_k = []
+                      shown_k = set()
+                      for li, ln in enumerate(lns_k):
+                          low = ln.lower()
+                          if any(k in low for k in kws):
+                              for ki in range(max(0, li - 2), min(len(lns_k), li + 10)):
+                                  if ki not in shown_k:
+                                      shown_k.add(ki)
+                                      matched_k.append(f"  L{ki+1}: {lns_k[ki]}")
+                              if len(matched_k) > 90:
+                                  break
+                      if matched_k:
+                          fc3_log.append(f"\n=== F-Cry3-NX {rel_f} (matches={kws}) ===\n" + "\n".join(matched_k) + "\n")
+
+                  # Вся история крашей/зависаний из заголовков комментариев F-Cry3-NX/app/src/fc3_debug_hooks.cpp
+                  nx_dbg = os.path.join(nx_dir, "app/src/fc3_debug_hooks.cpp")
+                  if os.path.isfile(nx_dbg):
+                      d_lns = open(nx_dbg, encoding="utf-8", errors="replace").read().splitlines()
+                      dbg_summary = [
+                          f"L{li+1}: {ln}" for li, ln in enumerate(d_lns)
+                          if ln.strip().startswith("//") and any(k in ln.lower() for k in ("crash", "boot", "hang", "deadlock", "fiber", "xhttp", "dirty", "prototype", "blocker", "hack", "fix"))
+                          or "REX_HOOK" in ln
+                      ]
+                      fc3_log.append(f"\n=== F-Cry3-NX fc3_debug_hooks.cpp SUMMARY ({len(dbg_summary)} lines) ===\n" + "\n".join(dbg_summary[:180]) + "\n")
+                      fc3_log.append("\n=== F-Cry3-NX fc3_debug_hooks.cpp L370..L785 (SwitchToFiber + 0x5555AAAA + sub_8365D018) ===\n" + "\n".join(f"L{k+1}: {d_lns[k]}" for k in range(369, min(785, len(d_lns)))) + "\n")
+                  nx_state_doc = os.path.join(nx_dir, "docs/FC3NX-STATE.md")
+                  if os.path.isfile(nx_state_doc):
+                      st_txt = open(nx_state_doc, encoding="utf-8", errors="replace").read()
+                      fc3_log.append(f"\n=== F-Cry3-NX docs/FC3NX-STATE.md ({len(st_txt)} bytes) ===\n{st_txt[:10000]}\n")
+
+                  # Быстрый sparse-осмотр ReXGlue 0.13.1 (shim/threading.cpp, fiber_posix.cpp, xboxkrnl_threading.cpp, xam_net.cpp XHttp)
+                  rex_probe = "workspace/rexglue-0131-probe"
+                  if not os.path.isdir(rex_probe):
+                      subprocess.run(
+                          ["git", "clone", "--branch", "v0.13.1", "--depth", "1", "--filter=blob:none", "--sparse",
+                           "https://github.com/rexglue/rexglue-sdk.git", rex_probe],
+                          capture_output=True, text=True
+                      )
+                      if os.path.isdir(rex_probe):
+                          subprocess.run(
+                              ["git", "-C", rex_probe, "sparse-checkout", "set",
+                               "src/kernel/shim/threading.cpp",
+                               "src/base/fiber_posix.cpp",
+                               "src/kernel/xboxkrnl/xboxkrnl_threading.cpp",
+                               "src/xam/xam_net.cpp",
+                               "src/kernel/xam/xam_forwards.cpp"],
+                              capture_output=True, text=True
+                          )
+                  for rp_rel, r_lim in (
+                      ("src/kernel/shim/threading.cpp", 10000),
+                      ("src/base/fiber_posix.cpp", 6000),
+                  ):
+                      rpf = os.path.join(rex_probe, rp_rel)
+                      if os.path.isfile(rpf):
+                          rtxt = open(rpf, encoding="utf-8", errors="replace").read()
+                          fc3_log.append(f"\n=== ReXGlue 0.13.1 {rp_rel} ({len(rtxt)} bytes) ===\n{rtxt[:r_lim]}\n")
+                  for rp_rel, r_kws in (
+                      ("src/kernel/xboxkrnl/xboxkrnl_threading.cpp", ("KeSetCurrentStackPointers", "UpdateGuestStackPointers")),
+                      ("src/xam/xam_net.cpp", ("XHttp", "NetDll_XHttp")),
+                      ("src/kernel/xam/xam_forwards.cpp", ("XHttp",)),
+                  ):
+                      rpf = os.path.join(rex_probe, rp_rel)
+                      if not os.path.isfile(rpf):
+                          continue
+                      rlns = open(rpf, encoding="utf-8", errors="replace").read().splitlines()
+                      rhits = []
+                      rseen = set()
+                      for li, ln in enumerate(rlns):
+                          if any(k in ln for k in r_kws):
+                              for ki in range(max(0, li - 2), min(len(rlns), li + 20)):
+                                  if ki not in rseen:
+                                      rseen.add(ki)
+                                      rhits.append(f"  L{ki+1}: {rlns[ki]}")
+                              if len(rhits) > 80:
+                                  break
+                      if rhits:
+                          fc3_log.append(f"\n=== ReXGlue 0.13.1 {rp_rel} ({r_kws}) ===\n" + "\n".join(rhits) + "\n")
+
+                  # Дамп всех сгенерированных fiber-функций FC3 (`sub_8362B6A8`, `sub_8362B2B0`..`sub_8362B310`, и ХВОСТ `sub_8363CE50`!)
+                  for probe_addr in ("8362B6A8", "8362B2C0", "8362B2D0", "8362B2E0", "8362B2F0", "8362B300"):
+                      p_re = re.compile(rf'(?m)^[ \t]*(?:(?:DEFINE_REX_FUNC|PPC_FUNC_IMPL|REX_FUNC|REX_PPC_FUNC)\s*\(\s*(?:__imp__)?|(?:extern\s+"C"\s+)?void\s+)sub_{probe_addr}\b', re.I)
+                      for cf in sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp"))):
+                          ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                          mp = p_re.search(ctxt)
+                          if mp:
+                              snippet = ctxt[mp.start():mp.start() + 2500]
+                              fc3_log.append(f"\n=== FC3 generated sub_{probe_addr} ({os.path.basename(cf)}) ===\n{snippet}\n")
+                              break
+
+
+              with open("build_logs/codegen.log", "w", encoding="utf-8") as f:
+                  f.write(f"Return code: {res.returncode}\n=== STDOUT ===\n{res.stdout}\n=== STDERR ===\n{res.stderr}\n")
+
+              # 4. Автодетект сгенерированных файлов в local/generated/default/ (*_init.h, *_pch.h, внешние хуки)
+              gen_files = sorted(os.listdir(gen_dir))
+              init_hdr = next((f for f in gen_files if f.endswith("_init.h")), None)
+              pch_hdr = next((f for f in gen_files if f.endswith("_pch.h")), None)
+              cpp_count = sum(1 for f in gen_files if f.endswith(".cpp"))
+              assert init_hdr, f"No *_init.h found in {gen_dir}: {gen_files[:20]}"
+              fc3_log.append(f"[OK] Codegen produced {cpp_count} .cpp files, init={init_hdr}, pch={pch_hdr}\n")
+              audit.append(f"[OK] FC3 ReXGlue 0.13.1 codegen: {cpp_count} .cpp files (init={init_hdr}, pch={pch_hdr})")
+
+              # Автодетект любых extern void <Hook>(...) из сгенерированных .cpp (0 шансов на Undefined symbol!)
+              extra_hooks = []
+              seen_hooks = set()
+              for cf in sorted(glob.glob(os.path.join(gen_dir, "*.cpp"))):
+                  ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                  for mh in re.finditer(r'(?m)^extern\s+(void\s+[A-Za-z_][A-Za-z0-9_]*\s*\([^)]*\))\s*;', ctxt):
+                      sig = mh.group(1).strip()
+                      if sig not in seen_hooks and not re.search(r'\b(?:__imp__|sub_[0-9A-Fa-f]+)\b', sig):
+                          seen_hooks.add(sig)
+                          extra_hooks.append(sig)
+              fc3_log.append(f"[HOOKS] Auto-detected {len(extra_hooks)} external midasm hook(s): {extra_hooks}\n")
+
+              # 4b. Пост-обработка сгенерированных fc3_recomp.*.cpp:
+              #     Лечит известный баг ReXGlue 0.13.1, когда условный PPC-переход (`if (!ctx.cr6.gt) goto loc_83494058;`)
+              #     уходит за границу функции (tail-call в другую sub_XXXXXXXX или общий эпилог) и даёт "use of undeclared label".
+              recomp_cpps = sorted(glob.glob(os.path.join(gen_dir, "*_recomp.*.cpp")))
+              defined_funcs = {}   # ADDR_UPPER -> exact sub_XXXXXXXX name
+              declared_in_hdr = set()
+              call_args_str = "ctx, base"
+              func_def_macro_sample = None
+
+              for hf in sorted(glob.glob(os.path.join(gen_dir, "*.h"))):
+                  htxt = open(hf, encoding="utf-8", errors="ignore").read()
+                  for m_hd in re.finditer(r'\b(sub_[0-9A-Fa-f]{8})\b', htxt):
+                      declared_in_hdr.add(m_hd.group(1).upper())
+
+              def_pat_macro = re.compile(r'(?m)^[ \t]*(?:DEFINE_REX_FUNC|PPC_FUNC_IMPL|REX_FUNC|REX_PPC_FUNC)\s*\(\s*(?:__imp__)?(sub_([0-9A-Fa-f]{8}))\s*\)')
+              def_pat_void = re.compile(r'(?m)^[ \t]*(?:extern\s+"C"\s+)?void\s+(sub_([0-9A-Fa-f]{8}))\s*\(')
+              call_sample_pat = re.compile(r'\bsub_[0-9A-Fa-f]{8}\s*\(([^;()\n]+)\)\s*;')
+
+              for cf in recomp_cpps:
+                  ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+                  for m_df in def_pat_macro.finditer(ctxt):
+                      defined_funcs[m_df.group(2).upper()] = m_df.group(1)
+                      if func_def_macro_sample is None:
+                          func_def_macro_sample = m_df.group(0).strip()
+                  for m_df in def_pat_void.finditer(ctxt):
+                      defined_funcs[m_df.group(2).upper()] = m_df.group(1)
+                  if call_args_str == "ctx, base":
+                      m_cs = call_sample_pat.search(ctxt)
+                      if m_cs:
+                          cand_args = m_cs.group(1).strip()
+                          if "ctx" in cand_args and "base" in cand_args:
+                              call_args_str = cand_args
+
+              fc3_log.append(f"[SANITIZER] Indexed {len(defined_funcs)} defined sub_* functions across {len(recomp_cpps)} files (call_args='{call_args_str}')\n")
+
+
+              lbl_decl_pat = re.compile(r'(?m)^[ \t]*(loc_[0-9A-Fa-f]+)\s*:')
+              goto_pat = re.compile(r'\bgoto\s+(loc_([0-9A-Fa-f]+))\s*;')
+              sub_call_pat = re.compile(r'\b(sub_([0-9A-Fa-f]{8}))\s*\(')
+
+              fix_stats = [0, 0]  # [tailcalls, fallbacks]
+              fixed_files = 0
+              missing_sub_calls = {}  # ADDR_UPPER -> exact_name
+
+              for cf in recomp_cpps:
+                  ctxt = open(cf, encoding="utf-8", errors="replace").read()
+                  # Проверяем неопределённые вызовы sub_XXXXXXXX только если индекс функций успешно собран (защита от дубликатов на линковке)
+                  if defined_funcs:
+                      for m_sc in sub_call_pat.finditer(ctxt):
+                          addr_u = m_sc.group(2).upper()
+                          if addr_u not in defined_funcs:
+                              missing_sub_calls[addr_u] = m_sc.group(1)
+
+                  if "goto loc_" not in ctxt:
+                      continue
+                  chunks = split_top_level_chunks(ctxt)
+                  file_changed = False
+                  extra_fwd_decls = []
+                  new_chunks = []
+
+                  for ch in chunks:
+                      if "goto loc_" not in ch:
+                          new_chunks.append(ch)
+                          continue
+                      declared_lbls = set(lbl_decl_pat.findall(ch))
+                      used_gotos = list(goto_pat.finditer(ch))
+                      undeclared = {m.group(1): m.group(2).upper() for m in used_gotos if m.group(1) not in declared_lbls}
+                      if not undeclared:
+                          new_chunks.append(ch)
+                          continue
+
+                      file_changed = True
+                      def repl_goto(m):
+                          lbl = m.group(1)
+                          if lbl not in undeclared:
+                              return m.group(0)
+                          addr_u = undeclared[lbl]
+                          if addr_u in defined_funcs:
+                              sub_nm = defined_funcs[addr_u]
+                              if sub_nm.upper() not in declared_in_hdr:
+                                  extra_fwd_decls.append(f"extern void {sub_nm}(PPCContext& ctx, uint8_t* base);")
+                              fix_stats[0] += 1
+                              fc3_log.append(f"  [FIX-TAILCALL] {os.path.basename(cf)}: goto {lbl}; -> {{ {sub_nm}({call_args_str}); return; }}\n")
+                              return f"{{ {sub_nm}({call_args_str}); return; }}"
+                          else:
+                              fix_stats[1] += 1
+                              fc3_log.append(f"  [FIX-FALLBACK] {os.path.basename(cf)}: goto {lbl}; -> {{ return; }} (0x{addr_u} not a function entry)\n")
+                              return f"{{ /* unresolved cross-fn branch to {lbl} */ return; }}"
+
+                      new_chunks.append(goto_pat.sub(repl_goto, ch))
+
+                  if file_changed:
+                      out_txt = "".join(new_chunks)
+                      if extra_fwd_decls:
+                          decls_block = "\n".join(sorted(set(extra_fwd_decls))) + "\n"
+                          m_inc = re.search(r'(?m)^#include\s+.*$', out_txt)
+                          if m_inc:
+                              out_txt = out_txt[:m_inc.end()] + "\n" + decls_block + out_txt[m_inc.end():]
+                          else:
+                              out_txt = decls_block + out_txt
+                      with open(cf, "w", encoding="utf-8") as f:
+                          f.write(out_txt)
+                      fixed_files += 1
+
+              audit.append(
+                  f"[SANITIZER] Fixed {fix_stats[0]} cross-fn tail-call(s) + {fix_stats[1]} fallback(s) "
+                  f"in {fixed_files} file(s); undefined sub_* calls: {len(missing_sub_calls)}"
+              )
+              fc3_log.append(
+                  f"[SANITIZER] Summary: tailcalls={fix_stats[0]}, fallbacks={fix_stats[1]}, "
+                  f"files={fixed_files}, missing_subs={sorted(missing_sub_calls.values())}\n"
+              )
+              # Сохраняем чистую копию generated_raw (ДО 4c-фиксов!) в кэш GitHub Actions для мгновенных следующих сборок
+              if build_mode != "audit_only_1min":
+                  if os.path.isdir(raw_gen_dir):
+                      shutil.rmtree(raw_gen_dir)
+                  shutil.copytree(gen_dir, raw_gen_dir)
+                  with open(os.path.join(raw_gen_dir, "_fc3_meta.json"), "w", encoding="utf-8") as mf:
+                      json.dump({
+                          "init_hdr": init_hdr,
+                          "pch_hdr": pch_hdr,
+                          "extra_hooks": extra_hooks,
+                          "missing_sub_calls": missing_sub_calls,
+                      }, mf)
+                  audit.append(f"[CODEGEN-CACHE] Staged {cpp_count} sanitized files into generated_raw for instant future builds")
 
           # 4c. FULL-STACK Far Cry 3 Boot, Fiber & Stability Fixes (1-в-1 с архитектурой plv890/F-Cry3-NX!):
           #     1) sub_8363CE50: вызывает оригинальный _fc3_orig_sub_8363CE50 (сохраняет/грузит ВСЕ регистры + CR/FPSCR/FPR/VMX
@@ -1475,16 +1565,17 @@ jobs:
                           continue
 
                   if need_b790 and "DEFINE_REX_FUNC(sub_8241B790)" in ch and "sub_8241B790" not in fc3_boot_patched:
-                      # EXACT F-Cry3-NX L705..L756 table-corruption guard (0x5555AAAA + 0xA3A3A3A3 fill pattern)!
+                      # Strict poison-only guard (0x5555AAAA, null-page < 0x10000, or repeating-byte fill 0xA3A3A3A3):
+                      # NEVER rejects valid 4K-heap pointers in 0x00010000..0x3FFFFFFF!
                       guard_b790 = (
                           "REX_FUNC_PROLOGUE();\n"
-                          "  // FC3 Boot Fix (F-Cry3-NX ~15s crash): reject uninitialized fill (0xA3A3A3A3) or poison (0x5555AAAA) table\n"
+                          "  // FC3 Boot Fix (F-Cry3-NX ~15s crash): reject ONLY uninitialized fill (0xA3A3A3A3) / poison (0x5555AAAA) / null-page\n"
                           "  {\n"
                           "    const u32 _o = ctx.r3.u32;\n"
-                          "    if (_o >= 0x40000000u && _o < 0xFFF00000u) {\n"
+                          "    if (_o >= 0x00010000u && _o < 0xFFF00000u) {\n"
                           "      const u32 _g = REX_LOAD_U32(_o + 4);\n"
                           "      const u32 _ng = REX_LOAD_U32(_o + 8) >> 14;\n"
-                          "      if (_ng != 0u && (_g < 0x40000000u || _g == 0x5555AAAAu || ((_g & 0xFFu) * 0x01010101u == _g))) {\n"
+                          "      if (_ng != 0u && (_g < 0x00010000u || _g == 0x5555AAAAu || ((_g & 0xFFu) * 0x01010101u == _g))) {\n"
                           "        ctx.r3.u64 = 0u;\n"
                           "        return;\n"
                           "      }\n"
@@ -1496,18 +1587,18 @@ jobs:
                           ch_b790 = ch_b790.replace(
                               "ctx.r6.u64 = REX_LOAD_U32(ctx.r3.u32 + 8);",
                               "ctx.r6.u64 = REX_LOAD_U32(ctx.r3.u32 + 8);\n"
-                              "\tif (ctx.r6.u32 < 0x40000000u || ctx.r6.u32 == 0x5555AAAAu || ((ctx.r6.u32 & 0xFFu) * 0x01010101u == ctx.r6.u32)) goto loc_8241B84C;",
+                              "\tif (ctx.r6.u32 < 0x00010000u || ctx.r6.u32 == 0x5555AAAAu || ((ctx.r6.u32 & 0xFFu) * 0x01010101u == ctx.r6.u32)) goto loc_8241B84C;",
                               1
                           )
                           ch_b790 = ch_b790.replace(
                               "ctx.r11.u64 = REX_LOAD_U32(ctx.r6.u32 + ctx.r8.u32);",
                               "ctx.r11.u64 = REX_LOAD_U32(ctx.r6.u32 + ctx.r8.u32);\n"
-                              "\tif (ctx.r11.u32 != 0u && (ctx.r11.u32 < 0x40000000u || ctx.r11.u32 == 0x5555AAAAu || ((ctx.r11.u32 & 0xFFu) * 0x01010101u == ctx.r11.u32))) ctx.r11.u64 = 0u;",
+                              "\tif (ctx.r11.u32 != 0u && (ctx.r11.u32 < 0x00010000u || ctx.r11.u32 == 0x5555AAAAu || ((ctx.r11.u32 & 0xFFu) * 0x01010101u == ctx.r11.u32))) ctx.r11.u64 = 0u;",
                               1
                           )
                           new_chunks.append(ch_b790)
                           fc3_boot_patched.add("sub_8241B790")
-                          audit.append(f"[FC3-BOOTFIX] Patched sub_8241B790 in {os.path.basename(cf)} (exact 0x5555AAAA + 0xA3A3A3A3 table/entry guard)")
+                          audit.append(f"[FC3-BOOTFIX] Patched sub_8241B790 in {os.path.basename(cf)} (strict poison/fill guard, preserves 4K heap)")
                           continue
 
                   if need_7888 and "DEFINE_REX_FUNC(sub_83657888)" in ch and "sub_83657888" not in fc3_boot_patched:
@@ -1886,6 +1977,10 @@ jobs:
                          "FC3_UNLOCK_FPS=0\\n"
                          "# FC3_GPUWAIT_YIELD: 1 = экономить P-ядро в D3D_GpuWaitStep\\n"
                          "FC3_GPUWAIT_YIELD=1\\n"
+                         "# FC3_IGNORE_NULL_CALL: 1 = не падать на NULL-колбэках (0x00000000) в меню, логировать lr и идти дальше\\n"
+                         "FC3_IGNORE_NULL_CALL=1\\n"
+                         "# FC3_IGNORE_ALL_BAD_CALLS: 1 = обходить любые нераспознанные вызовы на лету БЕЗ пересборки (по умолч. 0)\\n"
+                         "# FC3_IGNORE_ALL_BAD_CALLS=1\\n"
                          "# --- Тюнинг XeniOS Metal на лету (убери # перед флагом и перезапусти игру) ---\\n"
                          "# Включить Apple MetalFX апскейлер (резче на 480p/544p, +1-2 мс GPU):\\n"
                          "# --metal_presenter_use_metalfx=true\\n"
@@ -2004,6 +2099,14 @@ jobs:
               f.write(out + "\n\n" + "".join(fc3_log))
           PYEOF
 
+      - name: Save sanitized Far Cry 3 codegen cache
+        if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && steps.cache-fc3-codegen.outputs.cache-hit != 'true' && success() }}
+        continue-on-error: true
+        uses: actions/cache/save@v4
+        with:
+          path: workspace/fc3-ios/local/generated_raw
+          key: fc3-codegen-raw-v1-${{ env.XEX_SHA256 }}-${{ env.FC3_TU5_FILE }}
+
       - name: Restore cached A19 ReXGlue 0.13.1 iOS runtime (FC3 LiveContainer + VdQueryVideoMode)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
         id: cache-rexglue-fc3
@@ -2013,7 +2116,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/out/ios-arm64
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v4-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v5-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build A19 ReXGlue 0.13.1 iOS runtime
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && steps.cache-rexglue-fc3.outputs.cache-hit != 'true' }}
@@ -2501,6 +2604,101 @@ jobs:
                       print(msg)
                       sdk_fc3_log.append(msg + "\n")
 
+          # 4e. Patch InvalidFunctionTrap ("Call to invalid or unregistered function"):
+          #     - ALWAYS logs exact guest `lr`, `target`, `r3`, `r4`, `r31` directly into fc3_*.log (no symbolizer needed!)
+          #     - When `target == 0x00000000` (null callback/vtable in menu) and FC3_IGNORE_NULL_CALL != 0 (default ON),
+          #       returns `ctx.r3.u64 = 0` cleanly instead of SIGABRT!
+          trap_patched = False
+          for dp, dn, fns in os.walk(os.path.join(rex_src, "src")):
+              dn[:] = [d for d in dn if d not in (".git", "thirdparty", "out", "build")]
+              for fn in sorted(fns):
+                  if not fn.endswith((".cc", ".cpp", ".mm")):
+                      continue
+                  fp_t = os.path.join(dp, fn)
+                  ttxt = open(fp_t, encoding="utf-8", errors="replace").read()
+                  if "Call to invalid or unregistered function" not in ttxt:
+                      continue
+                  trel = os.path.relpath(fp_t, rex_src)
+                  tlns = ttxt.splitlines()
+                  for li, ln in enumerate(tlns):
+                      if "Call to invalid or unregistered function" in ln:
+                          sdk_fc3_log.append(
+                              f"[TRAP-CTX] {trel}:L{li+1}:\n"
+                              + "\n".join(f"  L{k+1}: {tlns[k]}" for k in range(max(0, li - 15), min(len(tlns), li + 15)))
+                              + "\n"
+                          )
+                          break
+                  # Match REX_FATAL / REXCPU_FATAL / REXLOG_CRITICAL / abort statement containing the message
+                  m_fatal = re.search(
+                      r'^([ \t]*)([A-Z0-9_]*(?:FATAL|CRITICAL|ERROR)[A-Z0-9_]*)\s*\(\s*"[^"]*Call to invalid or unregistered function[^"]*"\s*,\s*([^;]+?)\s*\)\s*;',
+                      ttxt,
+                      flags=re.M | re.S
+                  )
+                  if m_fatal and "FC3_IGNORE_NULL_CALL" not in ttxt:
+                      indent = m_fatal.group(1)
+                      fatal_mac = m_fatal.group(2)
+                      arg_expr = m_fatal.group(3).strip()
+                      # Detect PPCContext& parameter name in enclosing function (usually `ctx`)
+                      pre_ctx = ttxt[max(0, m_fatal.start() - 1200):m_fatal.start()]
+                      m_ctxp = re.findall(r'\bPPCContext\s*&\s*(\w+)', pre_ctx)
+                      ctx_var = m_ctxp[-1] if m_ctxp else "ctx"
+                      # Pick warning log macro available in this file
+                      warn_mac = next((m for m in ("REXCPU_WARN", "REXKRNL_WARN", "REXLOG_WARN", "REXCPU_ERROR", "REXLOG_ERROR") if m in ttxt), None)
+                      # If the fatal macro itself is e.g. REX_FATAL, derive REXLOG_WARN / fallback fprintf
+                      if not warn_mac:
+                          if "REXLOG_" in ttxt:
+                              warn_mac = "REXLOG_WARN"
+                          elif "REXCPU_" in ttxt:
+                              warn_mac = "REXCPU_WARN"
+                      if warn_mac:
+                          log_line = (
+                              f'{indent}  if (_fc3_tn <= 24u) {{ {warn_mac}("[FC3-TRAP] #{{}} invalid indirect call target=0x{{:08X}} '
+                              f'lr=0x{{:08X}} r3=0x{{:08X}} r4=0x{{:08X}} r31=0x{{:08X}} (ignored={{}})", '
+                              f'_fc3_tn, _fc3_tgt, static_cast<uint32_t>({ctx_var}.lr), {ctx_var}.r3.u32, {ctx_var}.r4.u32, {ctx_var}.r31.u32, _fc3_ign); }}'
+                          )
+                      else:
+                          log_line = (
+                              f'{indent}  if (_fc3_tn <= 24u) {{ std::fprintf(stderr, "[FC3-TRAP] #%u target=0x%08X lr=0x%08X r3=0x%08X r4=0x%08X r31=0x%08X\\n", '
+                              f'_fc3_tn, _fc3_tgt, static_cast<uint32_t>({ctx_var}.lr), {ctx_var}.r3.u32, {ctx_var}.r4.u32, {ctx_var}.r31.u32); }}'
+                          )
+                      trap_guard = (
+                          f"{indent}{{\n"
+                          f"{indent}  const uint32_t _fc3_tgt = static_cast<uint32_t>({arg_expr});\n"
+                          f"{indent}  static std::atomic<uint32_t> _fc3_trap_cnt{{0}};\n"
+                          f"{indent}  const uint32_t _fc3_tn = _fc3_trap_cnt.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                          f"{indent}  static const bool _fc3_allow_null = []() {{\n"
+                          f"{indent}    const char* _e = std::getenv(\"FC3_IGNORE_NULL_CALL\");\n"
+                          f"{indent}    return !(_e && _e[0] == '0');\n"
+                          f"{indent}  }}();\n"
+                          f"{indent}  static const bool _fc3_allow_all = []() {{\n"
+                          f"{indent}    const char* _e = std::getenv(\"FC3_IGNORE_ALL_BAD_CALLS\");\n"
+                          f"{indent}    return (_e && _e[0] == '1');\n"
+                          f"{indent}  }}();\n"
+                          f"{indent}  const bool _fc3_ign = (_fc3_tgt == 0u && _fc3_allow_null) || _fc3_allow_all;\n"
+                          f"{log_line}\n"
+                          f"{indent}  if (_fc3_ign) {{\n"
+                          f"{indent}    {ctx_var}.r3.u64 = 0u;\n"
+                          f"{indent}    return;\n"
+                          f"{indent}  }}\n"
+                          f"{indent}}}\n"
+                      )
+                      tnew = ttxt[:m_fatal.start()] + trap_guard + ttxt[m_fatal.start():]
+                      extra_h = "\n#include <atomic>\n#include <cstdio>\n#include <cstdlib>\n"
+                      inc_m = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', tnew, flags=re.M))
+                      if inc_m:
+                          tnew = tnew[:inc_m[-1].end()] + extra_h + tnew[inc_m[-1].end():]
+                      else:
+                          tnew = extra_h + tnew
+                      with open(fp_t, "w", encoding="utf-8") as f:
+                          f.write(tnew)
+                      trap_patched = True
+                      msg = f"[PATCH-SDK-FC3] {trel}: patched {fatal_mac} (logs guest lr/r3/r4/r31 + safe return on NULL 0x00000000 call!)"
+                      print(msg)
+                      sdk_fc3_log.append(msg + "\n")
+                  break
+          if not trap_patched:
+              sdk_fc3_log.append("[WARN-SDK-FC3] Could not locate/patch 'Call to invalid or unregistered function' trap!\n")
+
           # ВСЕГДА сначала пишем opt_audit.log и печатаем диагностику, и только потом проверяем xfile_patched!
           with open("build_logs/opt_audit.log", "a", encoding="utf-8") as f:
               f.write("".join(vid_audit) + "".join(sdk_fc3_log))
@@ -2558,7 +2756,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/out/ios-arm64
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v4-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v5-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Restore cached A19 XeniOS Metal driver for Far Cry 3
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -3094,6 +3292,7 @@ jobs:
             fc3-ccache-v1-${{ env.A19_CPU }}-${{ github.event.inputs.recomp_opt }}-
 
       - name: Build standalone Far Cry 3 iOS app (A19 ULTRA-MAX + ccache, no Xenith launcher)
+        id: build-fc3-app
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
         run: |
           set -euo pipefail
@@ -3131,16 +3330,25 @@ jobs:
           if [ "${{ github.event.inputs.recomp_opt }}" = "O2" ]; then
             JOBS=$(( NCPU > 2 ? 2 : NCPU ))
           else
-            JOBS=$(( NCPU > 3 ? 3 : NCPU ))
+            JOBS=$NCPU
           fi
           echo "Building standalone Far Cry 3 A19 ($A19_CPU, ${{ github.event.inputs.recomp_opt }}, ${{ github.event.inputs.metal_profile }}) with $JOBS parallel jobs + ccache..."
           cmake --build "$FC3_DIR/local/build-ios" --parallel "$JOBS" \
             2>&1 | tee build_logs/fc3_build.log
           ccache -s | tee -a build_logs/opt_audit.log || true
+          # Умное сохранение ccache: пропускаем 45-сек загрузку 1.5 ГБ, если перекомпилировано <15 файлов!
+          MISSES=$(ccache --print-stats 2>/dev/null | awk '$1=="cache_miss"{print $2}' || echo "999")
+          if [ -z "$MISSES" ] || [ "$MISSES" -ge 15 ] || [ -z "${{ steps.cache-fc3-ccache.outputs.cache-matched-key }}" ]; then
+            echo "[CCACHE] Misses=${MISSES:-?} -> saving updated ccache archive"
+            echo "save_ccache=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "[CCACHE-TURBO] Only $MISSES miss(es) -> skipping 1.5 GB ccache upload (saves ~45s!)"
+            echo "save_ccache=false" >> "$GITHUB_OUTPUT"
+          fi
           df -h
 
-      - name: Save ccache for Far Cry 3 C++ objects
-        if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && success() }}
+      - name: Save ccache for Far Cry 3 C++ objects (only on cold/major builds)
+        if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && steps.build-fc3-app.outputs.save_ccache == 'true' && success() }}
         continue-on-error: true
         uses: actions/cache/save@v4
         with:
@@ -3357,14 +3565,15 @@ jobs:
           # Экспортируем компактную карту адресов sub_* (для 100%-точной расшифровки любого крэша на iOS)
           FC3_MAIN_BIN=$(find "dist/Payload/$APP_NAME" -maxdepth 1 -type f \( -name "fc3" -o -name "wolverine" \) -print -quit || true)
           if [ -n "$FC3_MAIN_BIN" ] && [ -f "$FC3_MAIN_BIN" ]; then
-            nm -n "$FC3_MAIN_BIN" 2>/dev/null | grep -E ' [Tt] .*?(sub_[0-9A-Fa-f]{8}|fc3_fiber_)' | grep -v '\.island$' | gzip -9 > build_logs/fc3_syms.txt.gz || true
+            otool -l "$FC3_MAIN_BIN" 2>/dev/null | grep -E '^\s*(segname|sectname|addr|size) ' | head -n 60 >> build_logs/macho_rpath_audit.log || true
+            nm -n "$FC3_MAIN_BIN" 2>/dev/null | grep -E ' [TtSs] .*?(sub_[0-9A-Fa-f]{8}|fc3_fiber_)' | grep -v '\.island$' | gzip -1 > build_logs/fc3_syms.txt.gz || true
             ls -lh build_logs/fc3_syms.txt.gz || true
-            gzcat build_logs/fc3_syms.txt.gz 2>/dev/null | awk '$1 >= "0000000100600000"' | head -n 5 || true
+            gzcat build_logs/fc3_syms.txt.gz 2>/dev/null | awk '$1 >= "0000000100600000"' | head -n 10 || true
           fi
 
           (
             cd dist
-            zip -r -y -q "FarCry3-iOS-A19-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.res_preset }}-unsigned.ipa" Payload
+            zip -1 -r -y -q "FarCry3-iOS-A19-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.res_preset }}-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 

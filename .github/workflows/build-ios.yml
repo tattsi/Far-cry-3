@@ -2146,7 +2146,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/out/ios-arm64
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v6-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v7-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build A19 ReXGlue 0.13.1 iOS runtime
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && steps.cache-rexglue-fc3.outputs.cache-hit != 'true' }}
@@ -2739,7 +2739,8 @@ jobs:
           if not trap_patched:
               sdk_fc3_log.append("[WARN-SDK-FC3] Could not locate/patch 'Call to invalid or unregistered function' trap!\n")
 
-          # 4f. FC3_FAULT_SHIELD — Single-Run ARM64 Guest Fault Absorber & Collector!
+          # 4f. FC3_FAULT_SHIELD — EXACT ReXGlue 0.13.1 hook in crash_posix.cpp::ReporterSignalHandler
+          #     AND exception_handler_posix.cpp::ForwardUnclaimed (verified from opt_audit.log [SHIELD-CTX]!)
           shield_cpp = textwrap.dedent(r"""
             #include <atomic>
             #include <cstdint>
@@ -2845,6 +2846,14 @@ jobs:
               }
             }
             template <typename TSs>
+            inline uint64_t Fc3ReadLr(const TSs& ss) noexcept {
+              if constexpr (std::is_pointer_v<std::decay_t<decltype(ss.__lr)>>) {
+                return reinterpret_cast<uint64_t>(ss.__lr);
+              } else {
+                return static_cast<uint64_t>(ss.__lr);
+              }
+            }
+            template <typename TSs>
             inline void Fc3WritePc(TSs& ss, uint64_t pc) noexcept {
               if constexpr (std::is_pointer_v<std::decay_t<decltype(ss.__pc)>>) {
                 ss.__pc = reinterpret_cast<std::decay_t<decltype(ss.__pc)>>(pc);
@@ -2881,7 +2890,7 @@ jobs:
               }
             }
 
-            [[maybe_unused]] bool Fc3TrySurviveGuestFault(int signo, siginfo_t* info, void* raw_ctx) noexcept {
+            bool Fc3TrySurviveGuestFaultImpl(int signo, siginfo_t* info, void* raw_ctx) noexcept {
               if (!Fc3ShieldIsEnabled()) return false;
               if (signo != SIGBUS && signo != SIGSEGV) return false;
               if (!info || !raw_ctx) return false;
@@ -2892,7 +2901,7 @@ jobs:
 
               const uint64_t fault_addr = reinterpret_cast<uint64_t>(info->si_addr);
               const uint64_t base_cand = fault_addr & ~0xFFFFFFFFULL;
-              if (base_cand < 0x1000000000ULL) return false;
+              if (base_cand < 0x1000000000ULL) return false;  // Not 4GB guest memory — never mask real host bugs!
 
               bool base_match = false;
               for (int i = 0; i < 29; ++i) {
@@ -2906,7 +2915,7 @@ jobs:
               const uint64_t pc = Fc3ReadPc(ss);
               const uint64_t img_base = Fc3GetImgBase();
               if (img_base != 0u && (pc < img_base || pc >= img_base + 0x20000000ULL)) {
-                return false;
+                return false;  // Fault outside fc3 binary — never mask dylib/Metal/OS bugs!
               }
               if ((pc & 3u) != 0u || pc < 0x100000000ULL) return false;
 
@@ -2916,6 +2925,7 @@ jobs:
               uint32_t rt = 31u;
               bool decoded = false;
 
+              // 1. Single-register load/store: unsigned-imm, reg-offset, unscaled, pre/post-index (GPR + S/D/Q SIMD)
               if ((insn & 0x3B000000u) == 0x39000000u ||
                   ((insn & 0x3B200C00u) == 0x38200800u) ||
                   ((insn & 0x3B200000u) == 0x38000000u)) {
@@ -2934,7 +2944,9 @@ jobs:
                   else Fc3ZeroGpr(ss, rt);
                 }
                 decoded = true;
-              } else if ((insn & 0x3A000000u) == 0x28000000u) {
+              }
+              // 2. Load/Store Pair (LDP / STP / LDPSW / LDNP / STNP)
+              else if ((insn & 0x3A000000u) == 0x28000000u) {
                 const uint32_t v = (insn >> 26) & 1u;
                 const uint32_t l = (insn >> 22) & 1u;
                 is_vec = (v != 0u);
@@ -2958,7 +2970,9 @@ jobs:
                   }
                 }
                 decoded = true;
-              } else if ((insn & 0x3F000000u) == 0x08000000u) {
+              }
+              // 3. Load/Store Exclusive & Acquire/Release (LDXR / STXR / LDAR / STLR)
+              else if ((insn & 0x3F000000u) == 0x08000000u) {
                 const uint32_t l = (insn >> 22) & 1u;
                 is_load = (l != 0u);
                 rt = insn & 31u;
@@ -2968,7 +2982,22 @@ jobs:
                   Fc3ZeroGpr(ss, (insn >> 16) & 31u);
                 }
                 decoded = true;
-              } else if ((insn & 0x3B200C00u) == 0x38200000u) {
+              }
+              // 4. Apple A18/A19 FEAT_LRCPC (LDAPR) & FEAT_LRCPC2 (LDAPUR / STLUR)
+              else if ((insn & 0x3FE00C00u) == 0x38A00C00u) {
+                is_load = true;
+                rt = insn & 31u;
+                Fc3ZeroGpr(ss, rt);
+                decoded = true;
+              } else if ((insn & 0x3F200C00u) == 0x19000000u) {
+                const uint32_t opc = (insn >> 22) & 3u;
+                is_load = (opc != 0u);
+                rt = insn & 31u;
+                if (is_load) Fc3ZeroGpr(ss, rt);
+                decoded = true;
+              }
+              // 5. LSE Atomics (LDADD / LDCLR / LDEOR / LDSET / SWP) & CAS (Apple A18/A19 FEAT_LSE)
+              else if ((insn & 0x3B200C00u) == 0x38200000u) {
                 is_load = true;
                 rt = insn & 31u;
                 Fc3ZeroGpr(ss, rt);
@@ -2979,9 +3008,34 @@ jobs:
                 Fc3ZeroGpr(ss, rt);
                 decoded = true;
               }
+              // 6. Advanced SIMD structure load/store (LD1 / ST1)
+              else if ((insn & 0x3E000000u) == 0x0C000000u) {
+                is_vec = true;
+                is_load = (((insn >> 22) & 1u) != 0u);
+                rt = insn & 31u;
+                if (is_load) Fc3ZeroVec(uc->uc_mcontext, rt);
+                decoded = true;
+              }
 
-              if (!decoded) return false;
+              if (!decoded) {
+                int fd = Fc3EnsureShieldFd();
+                if (fd >= 0) {
+                  char buf[160];
+                  char* p = buf;
+                  char* end = buf + sizeof(buf) - 1;
+                  p = Fc3AppendStr(p, end, "[FC3-SHIELD UNDECODED] insn=0x");
+                  p = Fc3AppendHex(p, end, insn, 8);
+                  p = Fc3AppendStr(p, end, " pc_off=0x");
+                  p = Fc3AppendHex(p, end, img_base ? (pc - img_base) : pc, 8);
+                  p = Fc3AppendStr(p, end, " guest=0x");
+                  p = Fc3AppendHex(p, end, fault_addr & 0xFFFFFFFFULL, 8);
+                  p = Fc3AppendStr(p, end, "\n");
+                  (void)::write(fd, buf, static_cast<size_t>(p - buf));
+                }
+                return false;
+              }
 
+              // Loop breaker (256 hits max on same PC, 4096 total skips max)
               const uint32_t total = g_fc3_shield_total.fetch_add(1, std::memory_order_relaxed) + 1u;
               if (total > 4096u) return false;
 
@@ -3036,7 +3090,9 @@ jobs:
                       break;
                     }
                   }
-                  char buf[224];
+                  const uint64_t host_lr = Fc3ReadLr(ss);
+                  const uint64_t lr_off = (img_base && host_lr >= img_base && host_lr < img_base + 0x20000000ULL) ? (host_lr - img_base) : 0u;
+                  char buf[256];
                   char* p = buf;
                   char* end = buf + sizeof(buf) - 1;
                   p = Fc3AppendStr(p, end, "[FC3-SHIELD #");
@@ -3047,6 +3103,10 @@ jobs:
                   p = Fc3AppendHex(p, end, fault_addr & 0xFFFFFFFFULL, 8);
                   p = Fc3AppendStr(p, end, " pc_off=0x");
                   p = Fc3AppendHex(p, end, img_base ? (pc - img_base) : pc, 8);
+                  if (lr_off != 0u) {
+                    p = Fc3AppendStr(p, end, " lr_off=0x");
+                    p = Fc3AppendHex(p, end, lr_off, 8);
+                  }
                   p = Fc3AppendStr(p, end, " insn=0x");
                   p = Fc3AppendHex(p, end, insn, 8);
                   p = Fc3AppendStr(p, end, is_vec ? " reg=v" : " reg=x");
@@ -3066,9 +3126,14 @@ jobs:
               return true;
             }
             #else
-            [[maybe_unused]] bool Fc3TrySurviveGuestFault(int, siginfo_t*, void*) noexcept { return false; }
+            bool Fc3TrySurviveGuestFaultImpl(int, siginfo_t*, void*) noexcept { return false; }
             #endif
             }  // namespace
+
+            extern "C" __attribute__((visibility("default")))
+            bool Fc3TrySurviveGuestFaultC(int signo, siginfo_t* info, void* raw_ctx) noexcept {
+              return Fc3TrySurviveGuestFaultImpl(signo, info, raw_ctx);
+            }
 
             extern "C" __attribute__((visibility("default")))
             void Fc3ShieldInit(const char* log_path, uint64_t image_base, int enabled) {
@@ -3081,150 +3146,77 @@ jobs:
                 if (nfd >= 0) {
                   int prev = g_fc3_shield_fd.exchange(nfd, std::memory_order_acq_rel);
                   if (prev >= 0 && prev != nfd) ::close(prev);
+                  char buf[128];
+                  char* p = buf;
+                  char* end = buf + sizeof(buf) - 1;
+                  p = Fc3AppendStr(p, end, "[FC3-SHIELD ARMED] enabled=");
+                  p = Fc3AppendDec(p, end, enabled ? 1u : 0u);
+                  p = Fc3AppendStr(p, end, " img_base=0x");
+                  p = Fc3AppendHex(p, end, image_base, 12);
+                  p = Fc3AppendStr(p, end, "\n");
+                  (void)::write(nfd, buf, static_cast<size_t>(p - buf));
                 }
               }
             }
           """)
 
           shield_patched = False
-          sig_candidates = []
-          for dp, dn, fns in os.walk(os.path.join(rex_src, "src")):
-              dn[:] = [d for d in dn if d not in (".git", "thirdparty", "out", "build")]
-              for fn in sorted(fns):
-                  if not fn.endswith((".cc", ".cpp", ".mm")):
-                      continue
-                  fp_s = os.path.join(dp, fn)
-                  stxt = open(fp_s, encoding="utf-8", errors="replace").read()
-                  if "siginfo_t" in stxt and ("SIGBUS" in stxt or "SIGSEGV" in stxt or "sigaction" in stxt or "exception_handler" in fn.lower()):
-                      prio = 0 if ("exception_handler" in fn.lower() or "unhandled" in stxt.lower() or "crash" in stxt.lower()) else 1
-                      sig_candidates.append((prio, fp_s, stxt))
-          sig_candidates.sort(key=lambda x: (x[0], x[1]))
+          crash_p = os.path.join(rex_src, "src/base/crash_posix.cpp")
+          exh_p = os.path.join(rex_src, "src/base/exception_handler_posix.cpp")
 
-          pat_sigfn = re.compile(
-              r'(?m)^[ \t]*(?:static\s+)?void\s+(\w+)\s*\(\s*int\s+(?:/\*.*?\*/\s*)?(\w+)\s*,\s*(?:const\s+)?siginfo_t\s*\*\s*(\w+)\s*,\s*void\s*\*\s*(\w+)\s*\)\s*\{'
+          # 4f-1: Define shield + hook ReporterSignalHandler(signal_number, info, signal_context) in crash_posix.cpp
+          pat_rep = re.compile(
+              r'(void\s+ReporterSignalHandler\s*\(\s*int\s+(\w+)\s*,\s*(?:const\s+)?siginfo_t\s*\*\s*(\w+)\s*,\s*void\s*\*\s*(\w+)\s*\)\s*\{)'
           )
-          for _, fp_s, stxt in sig_candidates:
-              srel = os.path.relpath(fp_s, rex_src)
-              m_sf = pat_sigfn.search(stxt)
-              if not m_sf:
-                  continue
-              fn_name, p_sig, p_info, p_ctx = m_sf.group(1), m_sf.group(2), m_sf.group(3), m_sf.group(4)
-              b_idx = m_sf.end() - 1
-              depth = 0
-              end_idx = len(stxt)
-              in_str = None
-              i_c = b_idx
-              while i_c < len(stxt):
-                  ch = stxt[i_c]
-                  if in_str:
-                      if ch == '\\' and i_c + 1 < len(stxt):
-                          i_c += 2
-                          continue
-                      if ch == in_str:
-                          in_str = None
-                  else:
-                      if ch == '/' and i_c + 1 < len(stxt) and stxt[i_c + 1] == '/':
-                          nl = stxt.find('\n', i_c)
-                          i_c = len(stxt) if nl == -1 else nl + 1
-                          continue
-                      if ch == '/' and i_c + 1 < len(stxt) and stxt[i_c + 1] == '*':
-                          cl = stxt.find('*/', i_c + 2)
-                          i_c = len(stxt) if cl == -1 else cl + 2
-                          continue
-                      if ch in ('"', "'"):
-                          in_str = ch
-                      elif ch == '{':
-                          depth += 1
-                      elif ch == '}':
-                          depth -= 1
-                          if depth == 0:
-                              end_idx = i_c + 1
-                              break
-                  i_c += 1
-
-              fn_body = stxt[b_idx + 1:end_idx - 1]
-              sdk_fc3_log.append(f"[SHIELD-CTX] {srel}::{fn_name}({p_sig}, {p_info}, {p_ctx}):\n" + fn_body[:3500] + "\n")
-
-              body_lines = fn_body.splitlines(keepends=True)
-              rel_depth = 0
-              in_bc = False
-              handler_dispatch_seen = False
-              after_dispatch_line = -1
-              insert_line_idx = -1
-
-              for li, ln in enumerate(body_lines):
-                  s_strip = ln.strip()
-                  if rel_depth == 0 and handler_dispatch_seen and insert_line_idx == -1:
-                      if any(k in ln for k in ("crash", "Crash", "unhandled", "Unhandled", "Report", "Dump", "SIG_DFL", "sigaction", "old_action", "prev_action", "raise(", "abort(", "_exit(", "kill(", "signal(", "fprintf", "sa_sigaction", "sa_handler")):
-                          insert_line_idx = li
-                          break
-                  if rel_depth == 0 and insert_line_idx == -1 and re.match(r'if\s*\(\s*!\s*\w*handled\w*\s*\)\s*\{', s_strip):
-                      insert_line_idx = li + 1
-                      break
-
-                  k_i = 0
-                  n_l = len(ln)
-                  while k_i < n_l:
-                      c_l = ln[k_i]
-                      if in_bc:
-                          eb = ln.find("*/", k_i)
-                          if eb == -1:
-                              break
-                          in_bc = False
-                          k_i = eb + 2
-                          continue
-                      if c_l == '/' and k_i + 1 < n_l:
-                          if ln[k_i + 1] == '/':
-                              break
-                          if ln[k_i + 1] == '*':
-                              in_bc = True
-                              k_i += 2
-                              continue
-                      if c_l in ('"', "'"):
-                          q_c = c_l
-                          k_i += 1
-                          while k_i < n_l:
-                              if ln[k_i] == '\\' and k_i + 1 < n_l:
-                                  k_i += 2
-                              elif ln[k_i] == q_c:
-                                  k_i += 1
-                                  break
-                              else:
-                                  k_i += 1
-                          continue
-                      if c_l == '{':
-                          rel_depth += 1
-                      elif c_l == '}':
-                          rel_depth = max(0, rel_depth - 1)
-                      k_i += 1
-
-                  if any(k in ln for k in ("handler", "Handler", "callback", "Callback", "handlers_", "Dispatch")):
-                      handler_dispatch_seen = True
-                  if handler_dispatch_seen and rel_depth == 0 and after_dispatch_line == -1 and "}" in ln:
-                      after_dispatch_line = li + 1
-
-              if insert_line_idx == -1 and after_dispatch_line != -1:
-                  insert_line_idx = after_dispatch_line
-              if insert_line_idx != -1 and "Fc3TrySurviveGuestFault" not in stxt:
-                  guard_stmt = f"  if (Fc3TrySurviveGuestFault({p_sig}, {p_info}, {p_ctx})) {{ return; }}\n"
-                  body_lines.insert(insert_line_idx, guard_stmt)
-                  new_fn_body = "".join(body_lines)
-                  snew = stxt[:b_idx + 1] + new_fn_body + stxt[end_idx - 1:]
-                  inc_m = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', snew, flags=re.M))
+          if os.path.isfile(crash_p):
+              ctxt = open(crash_p, encoding="utf-8", errors="replace").read()
+              m_rep = pat_rep.search(ctxt)
+              if m_rep and "Fc3TrySurviveGuestFaultC" not in ctxt:
+                  p1, p2, p3 = m_rep.group(2), m_rep.group(3), m_rep.group(4)
+                  cnew = (
+                      ctxt[:m_rep.end()]
+                      + f"\n  if (Fc3TrySurviveGuestFaultC({p1}, {p2}, {p3})) {{ return; }}"
+                      + ctxt[m_rep.end():]
+                  )
+                  inc_m = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', cnew, flags=re.M))
                   if inc_m:
-                      snew = snew[:inc_m[-1].end()] + "\n" + shield_cpp + "\n" + snew[inc_m[-1].end():]
+                      cnew = cnew[:inc_m[-1].end()] + "\n" + shield_cpp + "\n" + cnew[inc_m[-1].end():]
                   else:
-                      snew = shield_cpp + "\n" + snew
-                  with open(fp_s, "w", encoding="utf-8") as f:
-                      f.write(snew)
+                      cnew = shield_cpp + "\n" + cnew
+                  with open(crash_p, "w", encoding="utf-8") as f:
+                      f.write(cnew)
                   shield_patched = True
-                  msg = f"[PATCH-SDK-FC3] {srel}::{fn_name}: injected FC3_FAULT_SHIELD (ARM64 guest fault absorber + fc3_faults.log collector) at line +{insert_line_idx}!"
+                  msg = f"[PATCH-SDK-FC3] src/base/crash_posix.cpp::ReporterSignalHandler: injected FC3_FAULT_SHIELD ({p1}, {p2}, {p3})!"
                   print(msg)
                   sdk_fc3_log.append(msg + "\n")
-                  break
 
-          if not shield_patched:
-              sdk_fc3_log.append("[WARN-SDK-FC3] FC3_FAULT_SHIELD did not match a SA_SIGINFO signal handler — see [SHIELD-CTX]\n")
+          # 4f-2: Also hook ForwardUnclaimed(signal_number, signal_info, signal_context) in exception_handler_posix.cpp
+          pat_fwd = re.compile(
+              r'(void\s+ForwardUnclaimed\s*\(\s*int\s+(\w+)\s*,\s*(?:const\s+)?siginfo_t\s*\*\s*(\w+)\s*,\s*void\s*\*\s*(\w+)\s*\)\s*\{)'
+          )
+          if shield_patched and os.path.isfile(exh_p):
+              etxt = open(exh_p, encoding="utf-8", errors="replace").read()
+              m_fwd = pat_fwd.search(etxt)
+              if m_fwd and "Fc3TrySurviveGuestFaultC" not in etxt:
+                  p1, p2, p3 = m_fwd.group(2), m_fwd.group(3), m_fwd.group(4)
+                  fwd_decl = '\nextern "C" bool Fc3TrySurviveGuestFaultC(int, siginfo_t*, void*) noexcept;\n'
+                  enew = (
+                      etxt[:m_fwd.end()]
+                      + f"\n  if (Fc3TrySurviveGuestFaultC({p1}, {p2}, {p3})) {{ return; }}"
+                      + etxt[m_fwd.end():]
+                  )
+                  inc_m = list(re.finditer(r'^#include\s+[<"][^>"]+[>"].*$', enew, flags=re.M))
+                  if inc_m:
+                      enew = enew[:inc_m[-1].end()] + fwd_decl + enew[inc_m[-1].end():]
+                  else:
+                      enew = fwd_decl + enew
+                  with open(exh_p, "w", encoding="utf-8") as f:
+                      f.write(enew)
+                  msg = f"[PATCH-SDK-FC3] src/base/exception_handler_posix.cpp::ForwardUnclaimed: hooked Fc3TrySurviveGuestFaultC({p1}, {p2}, {p3})!"
+                  print(msg)
+                  sdk_fc3_log.append(msg + "\n")
+
+          assert shield_patched, "FATAL: FC3_FAULT_SHIELD was NOT injected into src/base/crash_posix.cpp::ReporterSignalHandler!"
 
           # ВСЕГДА сначала пишем opt_audit.log и печатаем диагностику, и только потом проверяем xfile_patched!
           with open("build_logs/opt_audit.log", "a", encoding="utf-8") as f:
@@ -3283,7 +3275,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/out/ios-arm64
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v6-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v7-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Restore cached A19 XeniOS Metal driver for Far Cry 3
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -4093,7 +4085,7 @@ jobs:
           FC3_MAIN_BIN=$(find "dist/Payload/$APP_NAME" -maxdepth 1 -type f \( -name "fc3" -o -name "wolverine" \) -print -quit || true)
           if [ -n "$FC3_MAIN_BIN" ] && [ -f "$FC3_MAIN_BIN" ]; then
             otool -l "$FC3_MAIN_BIN" 2>/dev/null | grep -E '^\s*(segname|sectname|addr|size) ' | head -n 60 >> build_logs/macho_rpath_audit.log || true
-            nm -n "$FC3_MAIN_BIN" 2>/dev/null | grep -E ' [TtSs] .*?(sub_[0-9A-Fa-f]{8}|fc3_fiber_)' | grep -v '\.island$' | gzip -1 > build_logs/fc3_syms.txt.gz || true
+            nm -n "$FC3_MAIN_BIN" 2>/dev/null | grep -E ' [Tt] ' | grep -v '\.island$' | gzip -1 > build_logs/fc3_syms.txt.gz || true
             ls -lh build_logs/fc3_syms.txt.gz || true
             gzcat build_logs/fc3_syms.txt.gz 2>/dev/null | awk '$1 >= "0000000100600000"' | head -n 10 || true
           fi

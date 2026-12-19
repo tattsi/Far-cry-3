@@ -22,16 +22,16 @@ on:
       res_preset:
         description: "Дефолтное разрешение рендера (меняется без пересборки в Documents/fc3_env.txt)"
         required: true
-        default: "960x544"
+        default: "1280x720"
         type: choice
         options:
           - 960x544
           - 640x480
           - 1280x720
       metal_profile:
-        description: "Профиль XeniOS Metal (ultra — максимум FPS + FP16; safe — макс. совместимость Dunia без артефактов)"
+        description: "Профиль XeniOS Metal (safe — чистый XeniOS без урезанных CVAR/CAS; ultra — максимум FPS + FP16)"
         required: true
-        default: "ultra"
+        default: "safe"
         type: choice
         options:
           - ultra
@@ -1834,6 +1834,41 @@ jobs:
           )
           fc3_log.append(f"[FC3-BOOTFIX] Patches: {sorted(fc3_boot_patched)}, MmAllocEx_fixed={mm_alloc_ex_sites}, MmFree_guarded={mm_free_sites}\n")
 
+          # 4d. Нулевой по времени инспектор (в build_logs/fc3_audit.log) для точного фикса 60 FPS и звука в прологе:
+          #     1) Дамп ios-app/remoteio.mm и части main.mm (где настраивается аудиодрайвер remoteio/sdl3)
+          #     2) Все точки вызова __imp__VdSwap / VdSetVerticalBlankInterruptCallback / XAudioRegisterRenderDriverClient
+          for _rel_ios, _lim in (("ios-app/remoteio.mm", 9000), ("ios-app/main.mm", 6000)):
+              _fp_ios = os.path.join(fc3_dir, _rel_ios)
+              if os.path.isfile(_fp_ios):
+                  _itxt = open(_fp_ios, encoding="utf-8", errors="replace").read()
+                  fc3_log.append(f"\n=== [FC3-INSPECT-IOS] {_rel_ios} ({len(_itxt)} bytes) ===\n{_itxt[:_lim]}\n")
+
+          _probe_syms = (
+              "__imp__VdSwap(",
+              "__imp__VdSetVerticalBlankInterruptCallback(",
+              "__imp__XAudioRegisterRenderDriverClient(",
+              "__imp__XMACreateContext(",
+          )
+          _probe_hits = {s: [] for s in _probe_syms}
+          for cf in recomp_cpps:
+              ctxt = open(cf, encoding="utf-8", errors="ignore").read()
+              matched_s = [s for s in _probe_syms if s in ctxt and len(_probe_hits[s]) < 4]
+              if not matched_s:
+                  continue
+              bn = os.path.basename(cf)
+              for ch in split_top_level_chunks(ctxt):
+                  for s in matched_s:
+                      if s in ch and len(_probe_hits[s]) < 4:
+                          m_fn = re.search(r'DEFINE_REX_FUNC\((sub_[0-9A-Fa-f]{8})\)', ch)
+                          fn_nm = m_fn.group(1) if m_fn else "unknown"
+                          pos_s = ch.find(s)
+                          win_s = ch[max(0, pos_s - 1200):pos_s + 800]
+                          _probe_hits[s].append((fn_nm, bn, len(ch), win_s))
+          for s, items in _probe_hits.items():
+              fc3_log.append(f"\n=== [FC3-PROBE {s[:-1]}] ({len(items)} site(s)) ===\n")
+              for fn_nm, bn, clen, win_s in items:
+                  fc3_log.append(f"--- {fn_nm} ({bn}, {clen} bytes) ---\n{win_s}\n")
+
           # 5. Создаём чистый game_fixes.cpp специально для Far Cry 3 (БЕЗ адресов Росомахи!)
           gf_lines = []
           if pch_hdr:
@@ -3472,7 +3507,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-fc3-v2-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v3-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -3549,41 +3584,41 @@ jobs:
           opt_lines = [f"\n================ FC3 A19 XeniOS METAL AUDIT (profile={metal_profile}) ================\n"]
           cvars_found = []
 
-          # Базовые безопасные + A19 TBDR патчи (кэш текстур 384/768 МБ для защиты от Jetsam в открытом мире Far Cry 3!)
+          # safe = 100% стоковая точность XeniOS Metal (без урезания EDRAM/HDR/глубины/readback!) + Jetsam-лимиты iOS
           cvar_overrides = {
-              "edram_ranges_from_scissor": "true",
-              "submit_on_primary_buffer_end": "false",
-              "depth_clear_retarget_4x": "false",
-              "snorm16_render_target_full_range": "false",
-              "gamma_render_target_as_unorm16": "false",
               "metal_presenter_force_10bpc": "false",
               "metal_presenter_use_metalfx": "false",
               "guest_display_refresh_cap": "false",
-              "readback_resolve": "false",
-              "memexport_await_pixel_exports": "false",
-              "metal_finite_multiply": "false",
-              "metal_finite_multiply_general_fallback": "false",
-              "alu_round_toward_zero": "false",
-              "alu_rtz_draw_exact": "false",
-              "spirv_disable_signed_zero_inf_nan_preserve": "true",
-              "spirv_disable_rounding_mode_rte": "true",
-              "precise_interpolation": "false",
-              "texture_border_color_frac": "false",
-              "anisotropic_override": "0",
               "metal_pipeline_creation_threads": "2",
               "metal_compile_thread_qos": '"utility"',
               # Open-world Jetsam safety for LiveContainer on iOS: 384/768 MB (not 512/1024)
               "texture_cache_memory_limit_soft": "384",
               "texture_cache_memory_limit_hard": "768",
-              "render_target_path": '"performance"',
               "async_shader_compilation": "true",
               "store_shaders": "true",
-              "clear_memory_page_state": "false",
               "gpu_allow_invalid_fetch_constants": "true",
           }
 
           if metal_profile == "ultra":
               cvar_overrides.update({
+                  "edram_ranges_from_scissor": "true",
+                  "submit_on_primary_buffer_end": "false",
+                  "depth_clear_retarget_4x": "false",
+                  "snorm16_render_target_full_range": "false",
+                  "gamma_render_target_as_unorm16": "false",
+                  "readback_resolve": "false",
+                  "memexport_await_pixel_exports": "false",
+                  "metal_finite_multiply": "false",
+                  "metal_finite_multiply_general_fallback": "false",
+                  "alu_round_toward_zero": "false",
+                  "alu_rtz_draw_exact": "false",
+                  "spirv_disable_signed_zero_inf_nan_preserve": "true",
+                  "spirv_disable_rounding_mode_rte": "true",
+                  "precise_interpolation": "false",
+                  "texture_border_color_frac": "false",
+                  "anisotropic_override": "0",
+                  "render_target_path": '"performance"',
+                  "clear_memory_page_state": "false",
                   "metal_gamma_fetch_blend": "false",
                   "metal_rt16_fetch_blend": "false",
                   "execute_unclipped_draw_vs_on_cpu": "false",
@@ -3815,9 +3850,9 @@ jobs:
                       f.write(ms_new)
                   opt_lines.append("[PATCH-FP16] Injected SPIR-V RelaxedPrecision SSA pass into metal_shader.cc\n")
 
-          # 1-Pass 5-Tap half3 CAS в guest_output_bilinear (самопроверка через ninja с автооткатом!)
+          # 1-Pass 5-Tap half3 CAS в guest_output_bilinear — только в ultra (в safe оставляем чистый стоковый презентер!)
           ui_shader_dir = "deps/XeniOS/src/xenia/ui/shaders"
-          if os.path.isdir(ui_shader_dir):
+          if metal_profile == "ultra" and os.path.isdir(ui_shader_dir):
               for fn in sorted(os.listdir(ui_shader_dir)):
                   if "guest_output_bilinear" in fn and fn.endswith((".hlsl", ".slang", ".xesli")):
                       sfp = os.path.join(ui_shader_dir, fn)
@@ -3852,7 +3887,12 @@ jobs:
                           opt_lines.append(f"[PATCH-CAS] Injected 1-pass 5-tap half3 CAS into {fn}\n")
 
           opt_lines.append(f"[SUMMARY] Total XeniOS GPU CVAR defaults patched: {patched_count[0]}\n")
-          assert patched_count[0] >= 8, f"Expected >=8 GPU CVAR patches, got {patched_count[0]}"
+          min_expected = 8 if metal_profile == "ultra" else 2
+          assert patched_count[0] >= min_expected, f"Expected >={min_expected} GPU CVAR patches for {metal_profile}, got {patched_count[0]}"
+          opt_lines.append("=== KEY XeniOS CVAR DEFAULTS (readback/render_target/depth/gamma/metal) ===\n")
+          for _cv in sorted(set(cvars_found)):
+              if any(k in _cv.lower() for k in ("readback", "render_target", "depth", "gamma", "metal_", "edram", "clear_memory", "occlusion", "upload_range", "vsync", "refresh")):
+                  opt_lines.append("  " + _cv + "\n")
 
           with open("build_logs/xenios_cvars.txt", "w", encoding="utf-8") as f:
               f.write("\n".join(sorted(set(cvars_found))) + "\n")
@@ -3987,7 +4027,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: workspace/xenith/local/xenios-gpu/ios
-          key: xenith-metal-driver-ios26-fc3-v2-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v3-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}

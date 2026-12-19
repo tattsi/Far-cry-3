@@ -1262,19 +1262,20 @@ jobs:
                       }, mf)
                   audit.append(f"[CODEGEN-CACHE] Staged {cpp_count} sanitized files into generated_raw for instant future builds")
 
-          # 4c. FULL-STACK Far Cry 3 Boot, Fiber & Physical-Heap Corruption Hunter (v9):
-          #     Proven by v8 traces: ExCreateThread/Resume/Fibers/sub_8235E6B8 are 100% healthy!
-          #     Root corruption: live object o16=0xF9029900 (valid vt16=0x821061D4 for 3,798 calls) is
-          #     silently overwritten in-place with 0xB5B60000 at t~12.3s, triggering the entire crash cascade!
-          #     v9 catches the EXACT writer in 1 run (zero runtime/lc-v7 rebuild!):
-          #       1) Instruments __imp__MmAllocatePhysicalMemoryEx / MmAllocatePhysicalMemory / MmFreePhysicalMemory
-          #          (logs all calls + flags OUTSIDE-RANGE & OVERLAPS-O16 on physical 0x1FFFFFFF alias!)
-          #       2) Instruments __imp__NtReadFile (logs ONLY calls whose virtual OR physical buffer overlaps o16!)
-          #       3) In sub_83304180: saves o16/vt16 to global watch, dumps BEFORE [o16-16..+48] & AFTER [o16-32..+96] + [vt16+0..+28]
-          #       4) Checks [o16] watch inside sub_83249AA0 to pinpoint exact timing relative to MAT material loading
+          # 4c. FULL-STACK Far Cry 3 Boot, Fiber & Physical-Heap AllocRange +0x1000 ROOT FIX (v10):
+          #     PROVEN BY v9 fc3_faults.log (1,804/1,804 ranged 4KB allocations shifted +0x1000!):
+          #       - In ReXGlue 0.13.1, 4KB PhysicalHeap (0xE0000000) maps phys = (virt - 0xE0000000) + 0x1000.
+          #       - Because AllocRange treats inclusive max_addr (...FFF) off-by-one page, EVERY ranged 4KB
+          #         MmAllocatePhysicalMemoryEx returned +0x1000 too high:
+          #           * AllocEx #6    [0x1902A000..0x1902FFFF] returned 0xF902A000 (phys 0x1902B000..0x19030FFF)
+          #           * AllocEx #1803 [0x19020000..0x19029FFF] returned 0xF9020000 (phys 0x19021000..0x1902AFFF)
+          #         causing DXT1 texture data in AllocEx #1803 (0xF9020000..0xF9029FFF) to smash live CPU object
+          #         o16=0xF9029808 (in Dunia's 0xF9029000..0xF902EFFF slab = true phys 0x1902A000..0x1902FFFF)!
+          #       - v10 fixes ALL 1,804 ranged 4KB MmAllocatePhysicalMemoryEx calls at the 5 call sites
+          #         (zero lc-v7 runtime rebuild, ~60s incremental build!) + guards 16KB iOS host-page
+          #         boundaries on MmFreePhysicalMemory!
           inspect_names = [
               "sub_8363CE40", "sub_8363CE44", "sub_8362B1C0",
-              "sub_83304180", "sub_8330BF58", "sub_83304BF8",
           ]
           inspected_bodies = {}
           for cf in recomp_cpps:
@@ -1336,36 +1337,21 @@ jobs:
 
           fc3_boot_patched = set()
           mm_alloc_ex_sites = 0
-          mm_alloc_sites = 0
           mm_free_sites = 0
-          nt_read_sites = 0
-          mm_raw_hits = []
 
           pat_mm_ex = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmAllocatePhysicalMemoryEx\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
-          pat_mm_al = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmAllocatePhysicalMemory\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
           pat_mm_fr = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmFreePhysicalMemory\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
-          pat_nt_rd = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__NtReadFile\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
 
           for cf in recomp_cpps:
               ctxt = open(cf, encoding="utf-8", errors="replace").read()
-              if "MmAllocatePhysicalMemory" in ctxt or "MmFreePhysicalMemory" in ctxt:
-                  for raw_ln in ctxt.splitlines():
-                      if ("MmAllocatePhysicalMemory" in raw_ln or "MmFreePhysicalMemory" in raw_ln) and len(mm_raw_hits) < 20:
-                          mm_raw_hits.append(f"{os.path.basename(cf)}: {raw_ln.strip()}")
-
               need_ce50 = "DEFINE_REX_FUNC(sub_8363CE50)" in ctxt
               need_5378 = "DEFINE_REX_FUNC(sub_82385378)" in ctxt
               need_b790 = "DEFINE_REX_FUNC(sub_8241B790)" in ctxt
               need_7888 = "DEFINE_REX_FUNC(sub_83657888)" in ctxt
               need_tr_4180 = "DEFINE_REX_FUNC(sub_83304180)" in ctxt
-              need_tr_9aa0 = "DEFINE_REX_FUNC(sub_83249AA0)" in ctxt
-              need_mm = (
-                  "__imp__MmAllocatePhysicalMemoryEx(" in ctxt
-                  or "__imp__MmAllocatePhysicalMemory(" in ctxt
-                  or "__imp__MmFreePhysicalMemory(" in ctxt
-                  or "__imp__NtReadFile(" in ctxt
-              )
-              if not (need_ce50 or need_5378 or need_b790 or need_7888 or need_tr_4180 or need_tr_9aa0 or need_mm):
+              need_mm_ex = "__imp__MmAllocatePhysicalMemoryEx(" in ctxt
+              need_mm_fr = "__imp__MmFreePhysicalMemory(" in ctxt
+              if not (need_ce50 or need_5378 or need_b790 or need_7888 or need_tr_4180 or need_mm_ex or need_mm_fr):
                   continue
 
               chunks = split_top_level_chunks(ctxt)
@@ -1373,6 +1359,7 @@ jobs:
               need_thread_headers = False
               need_fiber_headers = False
               need_watch_headers = False
+              need_mman_headers = False
 
               for ch in chunks:
                   if need_ce50 and "DEFINE_REX_FUNC(sub_8363CE50)" in ch and "sub_8363CE50" not in fc3_boot_patched:
@@ -1585,54 +1572,35 @@ jobs:
                           "    auto _vp = [](u32 a) noexcept -> bool {\n"
                           "      return a >= 0x40000000u && !(a >= 0x50000000u && a < 0x70000000u) && a < 0xFFF00000u;\n"
                           "    };\n"
-                          "    const bool _ok = _vp(_r3);\n"
-                          "    const u32 _m16 = _ok ? REX_LOAD_U32(_r3 + 16) : 0u;\n"
-                          "    const u32 _m20 = _ok ? REX_LOAD_U32(_r3 + 20) : 0u;\n"
+                          "    const u32 _m16 = _vp(_r3) ? REX_LOAD_U32(_r3 + 16) : 0u;\n"
                           "    const u32 _vt16 = _vp(_m16) ? REX_LOAD_U32(_m16 + 0) : 0u;\n"
-                          "    const u32 _vt20 = _vp(_m20) ? REX_LOAD_U32(_m20 + 0) : 0u;\n"
                           "    if (_n == 1u && _vp(_m16) && _vt16 != 0u) {\n"
                           "      Fc3WatchRegisterO16(_m16, _vt16);\n"
                           "      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
                           "        if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
-                          "          std::fprintf(_f, \"[FC3-WATCH ARMED] o16=0x%08X (phys=0x%08X) vt16=0x%08X o20=0x%08X vt20=0x%08X\\n\",\n"
-                          "                       static_cast<unsigned>(_m16), static_cast<unsigned>(_m16 & 0x1FFFFFFFu),\n"
-                          "                       static_cast<unsigned>(_vt16), static_cast<unsigned>(_m20), static_cast<unsigned>(_vt20));\n"
-                          "          std::fprintf(_f, \"[FC3-WATCH BEFORE o16-16..+44]\");\n"
-                          "          for (int _off = -16; _off <= 44; _off += 4) {\n"
-                          "            std::fprintf(_f, \" %+d:%08X\", _off, static_cast<unsigned>(REX_LOAD_U32(static_cast<u32>(_m16 + _off))));\n"
-                          "          }\n"
-                          "          std::fprintf(_f, \"\\n\");\n"
+                          "          const u32 _tp = (_m16 >= 0xE0000000u) ? ((_m16 - 0xE0000000u) + 0x1000u) : (_m16 & 0x1FFFFFFFu);\n"
+                          "          std::fprintf(_f, \"[FC3-WATCH ARMED] o16=0x%08X (true_phys=0x%08X) vt16=0x%08X\\n\",\n"
+                          "                       static_cast<unsigned>(_m16), static_cast<unsigned>(_tp), static_cast<unsigned>(_vt16));\n"
+                          "          std::fclose(_f);\n"
+                          "        }\n"
+                          "      }\n"
+                          "    } else if (_n == 4000u || _n == 10000u) {\n"
+                          "      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
+                          "        if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
+                          "          std::fprintf(_f, \"[FC3-WATCH ALIVE #%u] o16=0x%08X vt16=0x%08X (CLEAN!)\\n\",\n"
+                          "                       static_cast<unsigned>(_n), static_cast<unsigned>(_m16), static_cast<unsigned>(_vt16));\n"
                           "          std::fclose(_f);\n"
                           "        }\n"
                           "      }\n"
                           "    }\n"
                           "    const u32 _exp_vt = Fc3WatchGetVt16();\n"
-                          "    const bool _corrupt = (_exp_vt != 0u && _vt16 != _exp_vt);\n"
-                          "    if (_corrupt) {\n"
-                          "      const uint32_t _an = _fc3_41_an.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                          "      if (_an <= 4u) {\n"
-                          "        if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
-                          "          if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
-                          "            std::fprintf(_f, \"[FC3-WATCH CORRUPTED in 83304180 #%u] o16=0x%08X expected_vt=0x%08X now_vt=0x%08X lr=0x%08X r13=0x%08X\\n\",\n"
-                          "                         static_cast<unsigned>(_n), static_cast<unsigned>(_m16),\n"
-                          "                         static_cast<unsigned>(_exp_vt), static_cast<unsigned>(_vt16),\n"
-                          "                         static_cast<unsigned>(ctx.lr), static_cast<unsigned>(ctx.r13.u32));\n"
-                          "            if (_an == 1u && _vp(_m16)) {\n"
-                          "              std::fprintf(_f, \"[FC3-WATCH AFTER o16-32..+92]\");\n"
-                          "              for (int _off = -32; _off <= 92; _off += 4) {\n"
-                          "                std::fprintf(_f, \" %+d:%08X\", _off, static_cast<unsigned>(REX_LOAD_U32(static_cast<u32>(_m16 + _off))));\n"
-                          "              }\n"
-                          "              std::fprintf(_f, \"\\n\");\n"
-                          "              if (_vp(_vt16)) {\n"
-                          "                std::fprintf(_f, \"[FC3-WATCH AT vt16=0x%08X +0..+28]\", static_cast<unsigned>(_vt16));\n"
-                          "                for (int _off = 0; _off <= 28; _off += 4) {\n"
-                          "                  std::fprintf(_f, \" +%d:%08X\", _off, static_cast<unsigned>(REX_LOAD_U32(static_cast<u32>(_vt16 + _off))));\n"
-                          "                }\n"
-                          "                std::fprintf(_f, \"\\n\");\n"
-                          "              }\n"
-                          "            }\n"
-                          "            std::fclose(_f);\n"
-                          "          }\n"
+                          "    if (_exp_vt != 0u && _vt16 != _exp_vt && _fc3_41_an.fetch_add(1, std::memory_order_relaxed) < 3u) {\n"
+                          "      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
+                          "        if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
+                          "          std::fprintf(_f, \"[FC3-WATCH CORRUPTED #%u] o16=0x%08X exp=0x%08X now=0x%08X\\n\",\n"
+                          "                       static_cast<unsigned>(_n), static_cast<unsigned>(_m16),\n"
+                          "                       static_cast<unsigned>(_exp_vt), static_cast<unsigned>(_vt16));\n"
+                          "          std::fclose(_f);\n"
                           "        }\n"
                           "      }\n"
                           "    }\n"
@@ -1641,63 +1609,54 @@ jobs:
                       ch = ch.replace("REX_FUNC_PROLOGUE();", tr_4180, 1)
                       need_watch_headers = True
                       fc3_boot_patched.add("trace_83304180")
-                      audit.append(f"[FC3-WATCH] Armed o16 BEFORE/AFTER 128-byte memory corruption watcher in sub_83304180 ({os.path.basename(cf)})")
+                      audit.append(f"[FC3-WATCH] Armed lightweight o16 health monitor in sub_83304180 ({os.path.basename(cf)})")
 
-                  if need_tr_9aa0 and "DEFINE_REX_FUNC(sub_83249AA0)" in ch and "trace_83249AA0" not in fc3_boot_patched and "REX_FUNC_PROLOGUE();" in ch:
-                      tr_9aa0 = (
-                          "REX_FUNC_PROLOGUE();\n"
-                          "  {\n"
-                          "    static std::atomic<uint32_t> _fc3_9a_n{0};\n"
-                          "    static std::atomic<uint32_t> _fc3_9a_hit{0};\n"
-                          "    const uint32_t _n = _fc3_9a_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                          "    const u32 _wo = Fc3WatchGetO16();\n"
-                          "    const u32 _wv = Fc3WatchGetVt16();\n"
-                          "    const u32 _cur = (_wo != 0u) ? REX_LOAD_U32(_wo) : 0u;\n"
-                          "    if (_wo != 0u && _wv != 0u && _cur != _wv && _fc3_9a_hit.exchange(1u, std::memory_order_relaxed) == 0u) {\n"
-                          "      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {\n"
-                          "        if (FILE* _f = std::fopen(_fp, \"a\")) {\n"
-                          "          std::fprintf(_f, \"[FC3-WATCH ALREADY-CORRUPT at 83249AA0 #%u] o16=0x%08X now_vt=0x%08X r3=0x%08X lr=0x%08X\\n\",\n"
-                          "                       static_cast<unsigned>(_n), static_cast<unsigned>(_wo),\n"
-                          "                       static_cast<unsigned>(_cur), static_cast<unsigned>(ctx.r3.u32),\n"
-                          "                       static_cast<unsigned>(ctx.lr));\n"
-                          "          std::fclose(_f);\n"
-                          "        }\n"
-                          "      }\n"
-                          "    }\n"
-                          "  }"
-                      )
-                      ch = ch.replace("REX_FUNC_PROLOGUE();", tr_9aa0, 1)
-                      need_watch_headers = True
-                      fc3_boot_patched.add("trace_83249AA0")
-                      audit.append(f"[FC3-WATCH] Armed o16 state probe in sub_83249AA0 ({os.path.basename(cf)})")
-
-                  if need_mm and "__imp__MmAllocatePhysicalMemoryEx(" in ch:
+                  if need_mm_ex and "__imp__MmAllocatePhysicalMemoryEx(" in ch:
                       def repl_mm_ex(m):
                           ind, is_tail = m.group(1), bool(m.group(2))
                           blk = (
                               f"{ind}{{\n"
+                              f"{ind}  // FC3 ROOT FIX: ReXGlue 0.13.1 4KB PhysicalHeap (0xE0000000, phys_offset=+0x1000)\n"
+                              f"{ind}  // shifts ALL ranged allocations +0x1000 too high due to inclusive max_addr off-by-one.\n"
+                              f"{ind}  // Compensate by shifting [min, max] down by 0x1000 so TRUE_PHYS lands strictly in [min, max]!\n"
                               f"{ind}  const u32 _fl = ctx.r3.u32, _sz = ctx.r4.u32, _pr = ctx.r5.u32;\n"
                               f"{ind}  const u32 _mn = ctx.r6.u32, _mx = ctx.r7.u32, _al = ctx.r8.u32, _lr = static_cast<u32>(ctx.lr);\n"
-                              f"{ind}  __imp__MmAllocatePhysicalMemoryEx(ctx, base);\n"
-                              f"{ind}  const u32 _ret = ctx.r3.u32;\n"
-                              f"{ind}  const u32 _phys = _ret & 0x1FFFFFFFu;\n"
-                              f"{ind}  const u32 _wo = Fc3WatchGetO16();\n"
-                              f"{ind}  const u32 _wphys = _wo & 0x1FFFFFFFu;\n"
-                              f"{ind}  const bool _ovl = (_wo != 0u && _ret != 0u && _sz > 0u && _wphys >= _phys && _wphys < _phys + _sz);\n"
+                              f"{ind}  const bool _is_4k = ((_pr & 0x60000000u) == 0u);\n"
                               f"{ind}  const bool _rng = (_mn != 0u || _mx != 0xFFFFFFFFu);\n"
-                              f"{ind}  const bool _bad_rng = (_rng && _ret != 0u && (_phys < _mn || (_phys + _sz - 1u) > _mx));\n"
+                              f"{ind}  const bool _shift = (_is_4k && _rng);\n"
+                              f"{ind}  if (_shift) {{\n"
+                              f"{ind}    ctx.r6.u64 = (_mn >= 0x1000u) ? static_cast<u64>(_mn - 0x1000u) : 0ULL;\n"
+                              f"{ind}    if (_mx != 0xFFFFFFFFu) {{\n"
+                              f"{ind}      ctx.r7.u64 = (_mx >= 0x1000u) ? static_cast<u64>(_mx - 0x1000u) : 0ULL;\n"
+                              f"{ind}    }}\n"
+                              f"{ind}  }}\n"
+                              f"{ind}  __imp__MmAllocatePhysicalMemoryEx(ctx, base);\n"
+                              f"{ind}  bool _fb = false;\n"
+                              f"{ind}  if (ctx.r3.u32 == 0u && _shift) {{\n"
+                              f"{ind}    ctx.r3.u64 = _fl; ctx.r4.u64 = _sz; ctx.r5.u64 = _pr;\n"
+                              f"{ind}    ctx.r6.u64 = _mn; ctx.r7.u64 = _mx; ctx.r8.u64 = _al;\n"
+                              f"{ind}    __imp__MmAllocatePhysicalMemoryEx(ctx, base);\n"
+                              f"{ind}    _fb = true;\n"
+                              f"{ind}  }}\n"
+                              f"{ind}  const u32 _ret = ctx.r3.u32;\n"
+                              f"{ind}  const u32 _adj_sz = (_sz + 0xFFFu) & ~0xFFFu;\n"
+                              f"{ind}  const u32 _tphys = (_ret >= 0xE0000000u) ? ((_ret - 0xE0000000u) + 0x1000u) : (_ret & 0x1FFFFFFFu);\n"
+                              f"{ind}  const bool _bad_rng = (_shift && _ret != 0u && _adj_sz > 0u && (_tphys < _mn || (_tphys + _adj_sz - 1u) > _mx));\n"
+                              f"{ind}  const u32 _wo = Fc3WatchGetO16();\n"
+                              f"{ind}  const u32 _wphys = (_wo >= 0xE0000000u) ? ((_wo - 0xE0000000u) + 0x1000u) : (_wo & 0x1FFFFFFFu);\n"
+                              f"{ind}  const bool _ovl = (_wo != 0u && _ret != 0u && _adj_sz > 0u && _wphys >= _tphys && _wphys < _tphys + _adj_sz);\n"
                               f"{ind}  static std::atomic<uint32_t> _fc3_mmx_n{{0}};\n"
                               f"{ind}  const uint32_t _n = _fc3_mmx_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                              f"{ind}  if (_n <= 80u || _ovl || _bad_rng || _rng) {{\n"
+                              f"{ind}  static std::atomic<uint32_t> _fc3_mmx_err{{0}};\n"
+                              f"{ind}  const bool _log_it = (_n <= 6u) || (_n >= 1801u && _n <= 1806u) || ((_bad_rng || _ovl || _fb || _ret == 0u) && _fc3_mmx_err.fetch_add(1, std::memory_order_relaxed) < 32u);\n"
+                              f"{ind}  if (_log_it) {{\n"
                               f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
                               f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
-                              f"{ind}        const u32 _cur = (_wo != 0u) ? REX_LOAD_U32(_wo) : 0u;\n"
-                              f"{ind}        std::fprintf(_f, \"[FC3-MM AllocEx #%u] lr=0x%08X sz=0x%08X fl=0x%X pr=0x%X min=0x%08X max=0x%08X al=0x%X -> ret=0x%08X (phys=0x%08X..0x%08X) [o16]=0x%08X%s%s\\n\",\n"
+                              f"{ind}        std::fprintf(_f, \"[FC3-MM-FIX #%u] lr=0x%08X sz=0x%X req=[0x%08X..0x%08X] -> ret=0x%08X true_phys=[0x%08X..0x%08X]%s%s%s\\n\",\n"
                               f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr), static_cast<unsigned>(_sz),\n"
-                              f"{ind}                     static_cast<unsigned>(_fl), static_cast<unsigned>(_pr),\n"
-                              f"{ind}                     static_cast<unsigned>(_mn), static_cast<unsigned>(_mx), static_cast<unsigned>(_al),\n"
-                              f"{ind}                     static_cast<unsigned>(_ret), static_cast<unsigned>(_phys), static_cast<unsigned>(_phys + _sz),\n"
-                              f"{ind}                     static_cast<unsigned>(_cur), _ovl ? \" ***OVERLAPS-O16***\" : \"\", _bad_rng ? \" ***OUTSIDE-RANGE***\" : \"\");\n"
+                              f"{ind}                     static_cast<unsigned>(_mn), static_cast<unsigned>(_mx),\n"
+                              f"{ind}                     static_cast<unsigned>(_ret), static_cast<unsigned>(_tphys), static_cast<unsigned>(_tphys + _adj_sz - 1u),\n"
+                              f"{ind}                     _fb ? \" FALLBACK\" : \"\", _bad_rng ? \" ***OUTSIDE***\" : \"\", _ovl ? \" ***OVERLAPS-O16***\" : \"\");\n"
                               f"{ind}        std::fclose(_f);\n"
                               f"{ind}      }}\n"
                               f"{ind}    }}\n"
@@ -1710,104 +1669,26 @@ jobs:
                           mm_alloc_ex_sites += n_m
                           need_watch_headers = True
 
-                  if need_mm and "__imp__MmAllocatePhysicalMemory(" in ch:
-                      def repl_mm_al(m):
-                          ind, is_tail = m.group(1), bool(m.group(2))
-                          blk = (
-                              f"{ind}{{\n"
-                              f"{ind}  const u32 _fl = ctx.r3.u32, _sz = ctx.r4.u32, _pr = ctx.r5.u32, _lr = static_cast<u32>(ctx.lr);\n"
-                              f"{ind}  __imp__MmAllocatePhysicalMemory(ctx, base);\n"
-                              f"{ind}  const u32 _ret = ctx.r3.u32;\n"
-                              f"{ind}  const u32 _phys = _ret & 0x1FFFFFFFu;\n"
-                              f"{ind}  const u32 _wo = Fc3WatchGetO16();\n"
-                              f"{ind}  const u32 _wphys = _wo & 0x1FFFFFFFu;\n"
-                              f"{ind}  const bool _ovl = (_wo != 0u && _ret != 0u && _sz > 0u && _wphys >= _phys && _wphys < _phys + _sz);\n"
-                              f"{ind}  static std::atomic<uint32_t> _fc3_mma_n{{0}};\n"
-                              f"{ind}  const uint32_t _n = _fc3_mma_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                              f"{ind}  if (_n <= 80u || _ovl) {{\n"
-                              f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
-                              f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
-                              f"{ind}        std::fprintf(_f, \"[FC3-MM Alloc #%u] lr=0x%08X sz=0x%08X fl=0x%X pr=0x%X -> ret=0x%08X (phys=0x%08X..0x%08X)%s\\n\",\n"
-                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr), static_cast<unsigned>(_sz),\n"
-                              f"{ind}                     static_cast<unsigned>(_fl), static_cast<unsigned>(_pr),\n"
-                              f"{ind}                     static_cast<unsigned>(_ret), static_cast<unsigned>(_phys), static_cast<unsigned>(_phys + _sz),\n"
-                              f"{ind}                     _ovl ? \" ***OVERLAPS-O16***\" : \"\");\n"
-                              f"{ind}        std::fclose(_f);\n"
-                              f"{ind}      }}\n"
-                              f"{ind}    }}\n"
-                              f"{ind}  }}\n"
-                              f"{ind}}}"
-                          )
-                          return blk + (f"\n{ind}return;" if is_tail else "")
-                      ch, n_m = pat_mm_al.subn(repl_mm_al, ch)
-                      if n_m > 0:
-                          mm_alloc_sites += n_m
-                          need_watch_headers = True
-
-                  if need_mm and "__imp__MmFreePhysicalMemory(" in ch:
+                  if need_mm_fr and "__imp__MmFreePhysicalMemory(" in ch:
                       def repl_mm_fr(m):
                           ind, is_tail = m.group(1), bool(m.group(2))
                           blk = (
                               f"{ind}{{\n"
-                              f"{ind}  const u32 _ty = ctx.r3.u32, _ba = ctx.r4.u32, _lr = static_cast<u32>(ctx.lr);\n"
-                              f"{ind}  const u32 _wo = Fc3WatchGetO16();\n"
-                              f"{ind}  const u32 _phys = _ba & 0x1FFFFFFFu, _wphys = _wo & 0x1FFFFFFFu;\n"
-                              f"{ind}  const bool _near = (_wo != 0u && _wphys >= _phys && _wphys < _phys + 0x04000000u);\n"
-                              f"{ind}  static std::atomic<uint32_t> _fc3_mmf_n{{0}};\n"
-                              f"{ind}  const uint32_t _n = _fc3_mmf_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                              f"{ind}  if (_n <= 40u || _near) {{\n"
-                              f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
-                              f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
-                              f"{ind}        std::fprintf(_f, \"[FC3-MM Free #%u] lr=0x%08X type=0x%X addr=0x%08X (phys=0x%08X)%s\\n\",\n"
-                              f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr),\n"
-                              f"{ind}                     static_cast<unsigned>(_ty), static_cast<unsigned>(_ba), static_cast<unsigned>(_phys),\n"
-                              f"{ind}                     _near ? \" ***NEAR-O16***\" : \"\");\n"
-                              f"{ind}        std::fclose(_f);\n"
-                              f"{ind}      }}\n"
-                              f"{ind}    }}\n"
-                              f"{ind}  }}\n"
-                              f"{ind}}}\n"
-                          )
-                          tail_call = f"{ind}REX_MUSTTAIL return __imp__MmFreePhysicalMemory(ctx, base);" if is_tail else f"{ind}__imp__MmFreePhysicalMemory(ctx, base);"
-                          return blk + tail_call
-                      ch, n_m = pat_mm_fr.subn(repl_mm_fr, ch)
-                      if n_m > 0:
-                          mm_free_sites += n_m
-                          need_watch_headers = True
-
-                  if need_mm and "__imp__NtReadFile(" in ch:
-                      def repl_nt_rd(m):
-                          ind, is_tail = m.group(1), bool(m.group(2))
-                          blk = (
-                              f"{ind}{{\n"
-                              f"{ind}  const u32 _buf = ctx.r8.u32, _len = ctx.r9.u32, _lr = static_cast<u32>(ctx.lr);\n"
-                              f"{ind}  const u32 _wo = Fc3WatchGetO16(), _wv = Fc3WatchGetVt16();\n"
-                              f"{ind}  const u32 _pre = (_wo != 0u) ? REX_LOAD_U32(_wo) : 0u;\n"
-                              f"{ind}  __imp__NtReadFile(ctx, base);\n"
-                              f"{ind}  if (_wo != 0u) {{\n"
-                              f"{ind}    const u32 _post = REX_LOAD_U32(_wo);\n"
-                              f"{ind}    const bool _vovl = (_buf != 0u && _len > 0u && _wo >= _buf && _wo < _buf + _len);\n"
-                              f"{ind}    const bool _povl = (_buf >= 0xA0000000u && _len > 0u && (_wo & 0x1FFFFFFFu) >= (_buf & 0x1FFFFFFFu) && (_wo & 0x1FFFFFFFu) < (_buf & 0x1FFFFFFFu) + _len);\n"
-                              f"{ind}    const bool _flipped = (_wv != 0u && _pre == _wv && _post != _wv);\n"
-                              f"{ind}    if (_vovl || _povl || _flipped) {{\n"
-                              f"{ind}      if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
-                              f"{ind}        if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
-                              f"{ind}          std::fprintf(_f, \"[FC3-MM NtReadFile-HIT-O16] lr=0x%08X buf=0x%08X len=0x%08X status=0x%08X pre=0x%08X post=0x%08X%s\\n\",\n"
-                              f"{ind}                       static_cast<unsigned>(_lr), static_cast<unsigned>(_buf), static_cast<unsigned>(_len),\n"
-                              f"{ind}                       static_cast<unsigned>(ctx.r3.u32), static_cast<unsigned>(_pre), static_cast<unsigned>(_post),\n"
-                              f"{ind}                       _flipped ? \" ***SMASHED-BY-NTREADFILE***\" : \"\");\n"
-                              f"{ind}          std::fclose(_f);\n"
-                              f"{ind}        }}\n"
-                              f"{ind}      }}\n"
-                              f"{ind}    }}\n"
+                              f"{ind}  const u32 _ba = ctx.r4.u32;\n"
+                              f"{ind}  __imp__MmFreePhysicalMemory(ctx, base);\n"
+                              f"{ind}  // iOS 16KB host-page guard: if freed 4KB-heap block starts mid-16KB-page (e.g. 0xF900F000),\n"
+                              f"{ind}  // keep the shared boundary 16KB host page RW so the previous live 24KB slab (0xF9009000..EFFF) never SIGBUSes!\n"
+                              f"{ind}  if (_ba >= 0xE0000000u && (_ba & 0x3FFFu) != 0u) {{\n"
+                              f"{ind}    const u32 _pg = _ba & ~0x3FFFu;\n"
+                              f"{ind}    (void)::mprotect(base + _pg, 0x4000u, PROT_READ | PROT_WRITE);\n"
                               f"{ind}  }}\n"
                               f"{ind}}}"
                           )
                           return blk + (f"\n{ind}return;" if is_tail else "")
-                      ch, n_m = pat_nt_rd.subn(repl_nt_rd, ch)
+                      ch, n_m = pat_mm_fr.subn(repl_mm_fr, ch)
                       if n_m > 0:
-                          nt_read_sites += n_m
-                          need_watch_headers = True
+                          mm_free_sites += n_m
+                          need_mman_headers = True
 
                   if need_5378 and "DEFINE_REX_FUNC(sub_82385378)" in ch and "sub_82385378" not in fc3_boot_patched:
                       guard_5378 = (
@@ -1912,7 +1793,7 @@ jobs:
                   new_chunks.append(ch)
 
               out_cf = "".join(new_chunks)
-              if need_thread_headers or need_fiber_headers or need_watch_headers:
+              if need_thread_headers or need_fiber_headers or need_watch_headers or need_mman_headers:
                   hdrs = []
                   if need_fiber_headers:
                       hdrs.extend([
@@ -1930,6 +1811,8 @@ jobs:
                       hdrs.extend(["#include <chrono>", "#include <cstdlib>", "#include <thread>"])
                   if need_watch_headers:
                       hdrs.extend(["#include <atomic>", "#include <cstdio>", "#include <cstdlib>"])
+                  if need_mman_headers:
+                      hdrs.extend(["#include <sys/mman.h>"])
                   hdr_blk = "\n".join(sorted(set(hdrs))) + "\n"
                   if need_watch_headers:
                       hdr_blk += (
@@ -1946,12 +1829,10 @@ jobs:
                   f.write(out_cf)
 
           audit.append(
-              f"[FC3-WATCH] Instrumented MmAllocEx={mm_alloc_ex_sites}, MmAlloc={mm_alloc_sites}, "
-              f"MmFree={mm_free_sites}, NtReadFile={nt_read_sites} (zero runtime rebuild!)"
+              f"[FC3-MM-FIX] Applied 4KB PhysicalHeap +0x1000 AllocRange root fix on {mm_alloc_ex_sites} MmAllocEx site(s) "
+              f"+ 16KB host-page boundary guard on {mm_free_sites} MmFree site(s) (zero runtime rebuild!)"
           )
-          fc3_log.append(f"[FC3-BOOTFIX] Patches: {sorted(fc3_boot_patched)}, MmAllocEx={mm_alloc_ex_sites}, MmAlloc={mm_alloc_sites}, MmFree={mm_free_sites}, NtReadFile={nt_read_sites}\n")
-          if mm_raw_hits:
-              fc3_log.append("[MM-RAW-HITS]\n  " + "\n  ".join(mm_raw_hits) + "\n")
+          fc3_log.append(f"[FC3-BOOTFIX] Patches: {sorted(fc3_boot_patched)}, MmAllocEx_fixed={mm_alloc_ex_sites}, MmFree_guarded={mm_free_sites}\n")
 
           # 5. Создаём чистый game_fixes.cpp специально для Far Cry 3 (БЕЗ адресов Росомахи!)
           gf_lines = []

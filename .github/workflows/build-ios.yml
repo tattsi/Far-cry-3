@@ -1397,6 +1397,7 @@ jobs:
                   or "__imp__XAudioSubmitRenderDriverFrame(" in ctxt
                   or "__imp__XMACreateContext(" in ctxt
                   or "DEFINE_REX_FUNC(sub_836BF6E0)" in ctxt
+                  or "DEFINE_REX_FUNC(sub_836BF4C0)" in ctxt
               )
               need_vdswap = "__imp__VdSwap(" in ctxt
               if not (need_ce50 or need_5378 or need_b790 or need_7888 or need_tr_4180 or need_mm_ex or need_mm_fr or need_xa or need_vdswap):
@@ -1686,6 +1687,14 @@ jobs:
                               f"{ind}    __imp__MmAllocatePhysicalMemoryEx(ctx, base);\n"
                               f"{ind}    _fb = true;\n"
                               f"{ind}  }}\n"
+                              f"{ind}  bool _lastres = false;\n"
+                              f"{ind}  if (ctx.r3.u32 == 0u && _shift) {{\n"
+                              f"{ind}    // FC3 last resort: exact range is busy -> never hand NULL to the game, take any free range instead\n"
+                              f"{ind}    ctx.r3.u64 = _fl; ctx.r4.u64 = _sz; ctx.r5.u64 = _pr;\n"
+                              f"{ind}    ctx.r6.u64 = 0ULL; ctx.r7.u64 = 0xFFFFFFFFULL; ctx.r8.u64 = _al;\n"
+                              f"{ind}    __imp__MmAllocatePhysicalMemoryEx(ctx, base);\n"
+                              f"{ind}    _lastres = (ctx.r3.u32 != 0u);\n"
+                              f"{ind}  }}\n"
                               f"{ind}  const u32 _ret = ctx.r3.u32;\n"
                               f"{ind}  const u32 _adj_sz = (_sz + 0xFFFu) & ~0xFFFu;\n"
                               f"{ind}  const u32 _tphys = (_ret >= 0xE0000000u) ? ((_ret - 0xE0000000u) + 0x1000u) : (_ret & 0x1FFFFFFFu);\n"
@@ -1696,7 +1705,7 @@ jobs:
                               f"{ind}  static std::atomic<uint32_t> _fc3_mmx_n{{0}};\n"
                               f"{ind}  const uint32_t _n = _fc3_mmx_n.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
                               f"{ind}  static std::atomic<uint32_t> _fc3_mmx_err{{0}};\n"
-                              f"{ind}  const bool _log_it = (_n <= 6u) || (_n >= 1801u && _n <= 1806u) || ((_bad_rng || _ovl || _fb || _ret == 0u) && _fc3_mmx_err.fetch_add(1, std::memory_order_relaxed) < 32u);\n"
+                              f"{ind}  const bool _log_it = (_n <= 6u) || (_n >= 1801u && _n <= 1806u) || ((_bad_rng || _ovl || _fb || _lastres || _ret == 0u) && _fc3_mmx_err.fetch_add(1, std::memory_order_relaxed) < 32u);\n"
                               f"{ind}  if (_log_it) {{\n"
                               f"{ind}    if (const char* _fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); _fp && *_fp) {{\n"
                               f"{ind}      if (FILE* _f = std::fopen(_fp, \"a\")) {{\n"
@@ -1704,9 +1713,20 @@ jobs:
                               f"{ind}                     static_cast<unsigned>(_n), static_cast<unsigned>(_lr), static_cast<unsigned>(_sz),\n"
                               f"{ind}                     static_cast<unsigned>(_mn), static_cast<unsigned>(_mx),\n"
                               f"{ind}                     static_cast<unsigned>(_ret), static_cast<unsigned>(_tphys), static_cast<unsigned>(_tphys + _adj_sz - 1u),\n"
-                              f"{ind}                     _fb ? \" FALLBACK\" : \"\", _bad_rng ? \" ***OUTSIDE***\" : \"\", _ovl ? \" ***OVERLAPS-O16***\" : \"\");\n"
+                              f"{ind}                     _fb ? \" FALLBACK\" : \"\", _bad_rng ? \" ***OUTSIDE***\" : \"\", _ovl ? \" ***OVERLAPS-O16***\" : (_lastres ? \" LASTRESORT\" : \"\"));\n"
                               f"{ind}        std::fclose(_f);\n"
                               f"{ind}      }}\n"
+                              f"{ind}    }}\n"
+                              f"{ind}    if (_fb || _lastres || _bad_rng || _ret == 0u) {{\n"
+                              f"{ind}      char _mb[320];\n"
+                              f"{ind}      std::snprintf(_mb, sizeof(_mb),\n"
+                              f"{ind}                    \"[FC3-MM-ANOMALY #%u] lr=0x%08X sz=0x%X fl=0x%X pr=0x%X al=0x%X req=[0x%08X..0x%08X] -> ret=0x%08X true_phys=[0x%08X..0x%08X]%s%s%s\",\n"
+                              f"{ind}                    static_cast<unsigned>(_n), static_cast<unsigned>(_lr), static_cast<unsigned>(_sz),\n"
+                              f"{ind}                    static_cast<unsigned>(_fl), static_cast<unsigned>(_pr), static_cast<unsigned>(_al),\n"
+                              f"{ind}                    static_cast<unsigned>(_mn), static_cast<unsigned>(_mx),\n"
+                              f"{ind}                    static_cast<unsigned>(_ret), static_cast<unsigned>(_tphys), static_cast<unsigned>(_tphys + _adj_sz - 1u),\n"
+                              f"{ind}                    _fb ? \" FALLBACK\" : \"\", _lastres ? \" LASTRESORT\" : \"\", (_ret == 0u) ? \" ***NULL-TO-GAME***\" : \"\");\n"
+                              f"{ind}      Fc3LogGameInfo(_mb);\n"
                               f"{ind}    }}\n"
                               f"{ind}  }}\n"
                               f"{ind}}}"
@@ -1781,11 +1801,20 @@ jobs:
                               f"{ind}{{\n"
                               f"{ind}  const u32 _idx = ctx.r3.u32, _buf = ctx.r4.u32, _lr = static_cast<u32>(ctx.lr);\n"
                               f"{ind}  u32 _nz = 0u;\n"
+                              f"{ind}  float _pk = 0.0f;\n"
                               f"{ind}  if (_buf >= 0x40000000u && _buf < 0xFFF00000u) {{\n"
-                              f"{ind}    for (u32 _k = 0u; _k < 64u; _k += 4u) {{ if (REX_LOAD_U32(_buf + _k) != 0u) ++_nz; }}\n"
+                              f"{ind}    for (u32 _k = 0u; _k < 256u; _k += 4u) {{\n"
+                              f"{ind}      const uint32_t _w = REX_LOAD_U32(_buf + _k);\n"
+                              f"{ind}      if (_w != 0u && _w != 0x80000000u) {{\n"
+                              f"{ind}        float _fv = 0.0f;\n"
+                              f"{ind}        std::memcpy(&_fv, &_w, 4);\n"
+                              f"{ind}        const float _av = (_fv < 0.0f) ? -_fv : _fv;\n"
+                              f"{ind}        if (_av > 1e-6f) {{ ++_nz; if (_av > _pk && _av < 100.0f) _pk = _av; }}\n"
+                              f"{ind}      }}\n"
+                              f"{ind}    }}\n"
                               f"{ind}  }}\n"
                               f"{ind}  __imp__XAudioSubmitRenderDriverFrame(ctx, base);\n"
-                              f"{ind}  Fc3AudioOnSubmit(_idx, _buf, _lr, ctx.r3.u32, _nz);\n"
+                              f"{ind}  Fc3AudioOnSubmit(_idx, _buf, _lr, ctx.r3.u32, _nz, _pk);\n"
                               f"{ind}}}"
                           )
                           return blk + (f"\n{ind}return;" if is_tail else "")
@@ -1861,6 +1890,10 @@ jobs:
                           ch = ch.replace("REX_FUNC_PROLOGUE();", tr_cb, 1)
                           need_watch_headers = True
                           fc3_boot_patched.add("trace_836BF6E0")
+
+                  if need_xa and "DEFINE_REX_FUNC(sub_836BF4C0)" in ch and "dump_836BF4C0" not in fc3_boot_patched:
+                      xa_cb_dump.append(f"=== sub_836BF4C0 ({os.path.basename(cf)}, {len(ch)} bytes) ===\n{ch[:10000]}\n")
+                      fc3_boot_patched.add("dump_836BF4C0")
 
                   if need_vdswap and "__imp__VdSwap(" in ch:
                       def repl_vdswap(m):
@@ -2028,7 +2061,7 @@ jobs:
                   if need_thread_headers:
                       hdrs.extend(["#include <chrono>", "#include <cstdlib>", "#include <thread>"])
                   if need_watch_headers:
-                      hdrs.extend(["#include <atomic>", "#include <cstdio>", "#include <cstdlib>"])
+                      hdrs.extend(["#include <atomic>", "#include <cstdio>", "#include <cstdlib>", "#include <cstring>"])
                   if need_mman_headers:
                       hdrs.extend(["#include <sys/mman.h>"])
                   hdr_blk = "\n".join(sorted(set(hdrs))) + "\n"
@@ -2039,7 +2072,7 @@ jobs:
                           'extern "C" uint32_t Fc3WatchGetVt16() noexcept;\n'
                           'extern "C" void Fc3LogGameInfo(const char* msg) noexcept;\n'
                           'extern "C" void Fc3AudioOnReg(uint32_t idx, uint32_t cb, uint32_t arg, uint32_t lr, uint32_t ret) noexcept;\n'
-                          'extern "C" void Fc3AudioOnSubmit(uint32_t idx, uint32_t buf, uint32_t lr, uint32_t ret, uint32_t nz) noexcept;\n'
+                          'extern "C" void Fc3AudioOnSubmit(uint32_t idx, uint32_t buf, uint32_t lr, uint32_t ret, uint32_t nz, float pk) noexcept;\n'
                           'extern "C" void Fc3AudioOnUnreg(uint32_t idx, uint32_t lr, uint32_t ret) noexcept;\n'
                       )
                   m_inc = re.search(r'(?m)^#include\s+.*$', out_cf)
@@ -2167,7 +2200,7 @@ jobs:
                             n, idx, idx, cb, arg, lr, ret);
               Fc3LogGameInfo(line);
             }
-            extern "C" void Fc3AudioOnSubmit(uint32_t idx, uint32_t buf, uint32_t lr, uint32_t ret, uint32_t nz) noexcept {
+            extern "C" void Fc3AudioOnSubmit(uint32_t idx, uint32_t buf, uint32_t lr, uint32_t ret, uint32_t nz, float pk) noexcept {
               uint64_t submits = 0, nonzero = 0;
               uint32_t cb = 0, arg = 0;
               if (auto* s = Fc3AudioFindOrAlloc(idx)) {
@@ -2179,11 +2212,11 @@ jobs:
               }
               const bool is_err = (ret != 0u && g_fc3_xas_err.fetch_add(1, std::memory_order_relaxed) < 8u);
               if (submits == 1u || submits == 2u || (submits > 0u && (submits % 1000u) == 0u) || is_err) {
-                char line[256];
+                char line[288];
                 std::snprintf(line, sizeof(line),
-                              "[FC3-AUDIO Stats idx=%u submits=%llu nonzero=%llu] cb=0x%08X arg=0x%08X lr=0x%08X buf=0x%08X nz=%u/16 ret=0x%08X",
+                              "[FC3-AUDIO Stats idx=%u submits=%llu nonzero=%llu] cb=0x%08X arg=0x%08X lr=0x%08X buf=0x%08X nz=%u/64 peak=%.4f ret=0x%08X",
                               idx, static_cast<unsigned long long>(submits), static_cast<unsigned long long>(nonzero),
-                              cb, arg, lr, buf, nz, ret);
+                              cb, arg, lr, buf, nz, static_cast<double>(pk), ret);
                 Fc3LogGameInfo(line);
               }
             }
@@ -2774,7 +2807,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v10-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v12-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build A19 ReXGlue 0.13.1 iOS runtime
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && steps.cache-rexglue-fc3.outputs.cache-hit != 'true' }}
@@ -4017,7 +4050,166 @@ jobs:
           if not apu_reg_patched:
               print("::warning title=Patch inactive::apu.cpp RegisterClient ordering/drain patch matched 0 sites")
 
-          assert asys_patched and apu_reg_patched, f"FATAL: FC3 audio deadlock fixes not applied (asys={asys_patched}, apu_reg={apu_reg_patched})!"
+          # 4i. FC3 audio diagnostics on the HOST side (apu.cpp): how often did the host ask the game for a frame?
+          #     Guest [FC3-AUDIO Stats] shows SUBMITS per client, [FC3-AUDIO CB] shows CALLBACKS per slot:
+          #       callbacks >> submits -> game gets the callback but never submits (game-side stall)
+          #       callbacks == 0       -> host never asks (semaphore / credit / worker problem)
+          apu_diag_patched = False
+          if os.path.isfile(apu_cpp_path):
+              dtxt = open(apu_cpp_path, encoding="utf-8", errors="replace").read()
+              if "g_fc3_cb_n" not in dtxt:
+                  pat_cbcall = re.compile(r'([ \t]*)(u64 args\[\] = \{client_callback_arg\};[ \t]*\n)')
+                  pat_regfree = re.compile(r'([ \t]*)(\*free = \{\*stream, callback, callback_arg, ptr, true\};[ \t]*\n)')
+
+                  def _repl_cb(m):
+                      ind = m.group(1)
+                      lines = [
+                          "{",
+                          "  const uint64_t fc3_n = g_fc3_cb_n[index & 63u].fetch_add(1, std::memory_order_relaxed) + 1u;",
+                          "  if (fc3_n <= 3u || (fc3_n % 1000u) == 0u) {",
+                          '    REXAPU_INFO("[FC3-AUDIO CB] slot={} callbacks_since_register={} cb=0x{:08X} arg=0x{:08X}", static_cast<unsigned>(index), fc3_n, client_callback, client_callback_arg);',
+                          "  }",
+                          "}",
+                      ]
+                      return "".join(ind + ln + "\n" for ln in lines) + m.group(0)
+
+                  def _repl_reg(m):
+                      ind = m.group(1)
+                      lines = [
+                          "g_fc3_cb_n[index & 63u].store(0, std::memory_order_relaxed);",
+                          'REXAPU_INFO("[FC3-AUDIO HostReg] slot={} cb=0x{:08X} arg=0x{:08X} wrapped_arg=0x{:08X} credits={}", static_cast<unsigned>(index), callback, callback_arg, ptr, static_cast<unsigned>(queued_frames_));',
+                      ]
+                      return m.group(0) + "".join(ind + ln + "\n" for ln in lines)
+
+                  d1, n_cb = pat_cbcall.subn(_repl_cb, dtxt, count=1)
+                  d2, n_rg = pat_regfree.subn(_repl_reg, d1, count=1)
+                  if n_cb == 1 and n_rg == 1:
+                      incs = list(re.finditer(r'(?m)^#include\s+[<"][^\n]+$', d2))
+                      ins_at = incs[-1].end() if incs else 0
+                      d2 = d2[:ins_at] + "\n#include <atomic>\n#include <cstdint>\nstatic std::atomic<uint64_t> g_fc3_cb_n[64];\n" + d2[ins_at:]
+                      with open(apu_cpp_path, "w", encoding="utf-8") as f:
+                          f.write(d2)
+                      apu_diag_patched = True
+                      msg = "[PATCH-SDK-FC3] src/kernel/apu.cpp: per-slot guest-callback counters ([FC3-AUDIO CB] / [FC3-AUDIO HostReg])"
+                      print(msg)
+                      sdk_fc3_log.append(msg + "\n")
+          if not apu_diag_patched:
+              print("::warning title=Patch inactive::apu.cpp callback-counter diagnostics matched 0 sites (no [FC3-AUDIO CB] lines will appear)")
+
+          # 4j. FC3 AUDIO FIX: XAudioGetVoiceCategoryVolumeChangeMask returns 0xFFFFFFFF once per registered client
+          #     so XAudio2 mixer fetches category volumes (1.0f) via XAudioGetVoiceCategoryVolume instead of staying muted!
+          volmask_patched = False
+          xa_krnl_path = os.path.join(rex_src, "src/kernel/xboxkrnl/xboxkrnl_audio.cpp")
+          if os.path.isfile(xa_krnl_path):
+              xatxt = open(xa_krnl_path, encoding="utf-8", errors="replace").read()
+              if "g_fc3_volmask_dirty" not in xatxt:
+                  pat_vm = re.compile(
+                      r'(u32 XAudioGetVoiceCategoryVolumeChangeMask_entry\s*\(\s*MappedVoid\s+(\w+)\s*,\s*MappedU32\s+(\w+)\s*\)\s*\{[\s\S]*?)(\*\3\s*=\s*0\s*;)'
+                  )
+                  pat_xr = re.compile(
+                      r'(\*driver_ptr\s*=\s*0x41550000\s*\|\s*\(\*index\s*&\s*0x0000FFFF\)\s*;)'
+                  )
+                  xa1, n_vm = pat_vm.subn(
+                      r'\1const u32 _fc3_slot = \2.GetGuestAddress() & 63u;\n'
+                      r'  static const bool _fc3_vm_en = []() { const char* e = std::getenv("FC3_AUDIO_VOLMASK"); return !(e && e[0] == \'0\'); }();\n'
+                      r'  *\3 = (_fc3_vm_en && g_fc3_volmask_dirty[_fc3_slot].exchange(false, std::memory_order_acq_rel)) ? 0xFFFFFFFFu : 0u;',
+                      xatxt,
+                      count=1
+                  )
+                  xa2, n_xr = pat_xr.subn(
+                      r'g_fc3_volmask_dirty[*index & 63u].store(true, std::memory_order_release);\n  \1',
+                      xa1,
+                      count=1
+                  )
+                  if n_vm == 1 and n_xr == 1:
+                      xa2 = insert_top_level_unconditional(
+                          xa2,
+                          "#include <atomic>\n#include <cstdlib>\nstatic std::atomic<bool> g_fc3_volmask_dirty[64];\n"
+                      )
+                      with open(xa_krnl_path, "w", encoding="utf-8") as f:
+                          f.write(xa2)
+                      volmask_patched = True
+                      msg = "[PATCH-SDK-FC3] src/kernel/xboxkrnl/xboxkrnl_audio.cpp: one-shot 0xFFFFFFFF XAudioGetVoiceCategoryVolumeChangeMask per client"
+                      print(msg)
+                      sdk_fc3_log.append(msg + "\n")
+          if not volmask_patched:
+              print("::warning title=Patch inactive::xboxkrnl_audio.cpp volmask patch matched 0 sites")
+
+          # 4k. FC3 XMA DECODER TELEMETRY (src/kernel/xma/context.cpp): proves whether XMA decodes real PCM or hits err4/ov0_empty
+          xma_diag_patched = False
+          xma_ctx_path = os.path.join(rex_src, "src/kernel/xma/context.cpp")
+          if os.path.isfile(xma_ctx_path):
+              xmtxt = open(xma_ctx_path, encoding="utf-8", errors="replace").read()
+              if "g_fc3_xma_dec_calls" not in xmtxt:
+                  pat_ov0 = re.compile(
+                      r'([ \t]*if\s*\(\s*output_rb\.IsEmpty\(\)\s*\)\s*\{\s*\n[ \t]*data\.output_buffer_valid\s*=\s*0;\s*\n[ \t]*\})'
+                  )
+                  pat_e4 = re.compile(
+                      r'([ \t]*)(data->error_status\s*=\s*4;\s*\n[ \t]*return;)'
+                  )
+                  pat_dec = re.compile(
+                      r'([ \t]*const bool decoded = DecodePacket\(av_context_, av_packet_, av_frame_\);\s*\n)'
+                  )
+                  xm1, n_ov0 = pat_ov0.subn(
+                      r'  if (output_rb.IsEmpty()) {\n'
+                      r'    g_fc3_xma_ov0_empty.fetch_add(1, std::memory_order_relaxed);\n'
+                      r'    data.output_buffer_valid = 0;\n'
+                      r'  }',
+                      xmtxt,
+                      count=1
+                  )
+                  xm2, n_e4 = pat_e4.subn(
+                      r'\1{\n'
+                      r'\1  const uint64_t _en = g_fc3_xma_err4.fetch_add(1, std::memory_order_relaxed) + 1u;\n'
+                      r'\1  if (_en <= 8u || (_en % 500u) == 0u) {\n'
+                      r'\1    REXAPU_WARN("[FC3-XMA-ERR4 #{}] ctx={} stereo={} rate={} b0v={} b1v={} cur={} roff={}", _en, GetID(), static_cast<unsigned>(data->is_stereo), static_cast<unsigned>(data->sample_rate), static_cast<unsigned>(data->input_buffer_0_valid), static_cast<unsigned>(data->input_buffer_1_valid), static_cast<unsigned>(data->current_buffer), static_cast<unsigned>(data->input_buffer_read_offset));\n'
+                      r'\1  }\n'
+                      r'\1}\n'
+                      r'\1\2',
+                      xm1
+                  )
+                  xm3, n_dec = pat_dec.subn(
+                      r'\1  {\n'
+                      r'    const uint64_t _dn = g_fc3_xma_dec_calls.fetch_add(1, std::memory_order_relaxed) + 1u;\n'
+                      r'    if (decoded) {\n'
+                      r'      g_fc3_xma_dec_ok.fetch_add(1, std::memory_order_relaxed);\n'
+                      r'      const auto* _p0 = reinterpret_cast<const float*>(av_frame_->data[0]);\n'
+                      r'      if (_p0) {\n'
+                      r'        for (int _si = 0; _si < 64; ++_si) {\n'
+                      r'          if (_p0[_si] > 1e-5f || _p0[_si] < -1e-5f) { g_fc3_xma_pcm_nz.fetch_add(1, std::memory_order_relaxed); break; }\n'
+                      r'        }\n'
+                      r'      }\n'
+                      r'    } else {\n'
+                      r'      g_fc3_xma_dec_fail.fetch_add(1, std::memory_order_relaxed);\n'
+                      r'    }\n'
+                      r'    if (_dn == 1u || _dn == 50u || (_dn % 1000u) == 0u) {\n'
+                      r'      REXAPU_INFO("[FC3-XMA-STATS] dec_calls={} ok={} fail={} pcm_nz={} err4={} ov0_empty={}", _dn, g_fc3_xma_dec_ok.load(std::memory_order_relaxed), g_fc3_xma_dec_fail.load(std::memory_order_relaxed), g_fc3_xma_pcm_nz.load(std::memory_order_relaxed), g_fc3_xma_err4.load(std::memory_order_relaxed), g_fc3_xma_ov0_empty.load(std::memory_order_relaxed));\n'
+                      r'    }\n'
+                      r'  }\n',
+                      xm2,
+                      count=1
+                  )
+                  if n_ov0 == 1 and n_e4 == 2 and n_dec == 1:
+                      xm3 = insert_top_level_unconditional(
+                          xm3,
+                          "#include <atomic>\n"
+                          "static std::atomic<uint64_t> g_fc3_xma_dec_calls{0};\n"
+                          "static std::atomic<uint64_t> g_fc3_xma_dec_ok{0};\n"
+                          "static std::atomic<uint64_t> g_fc3_xma_dec_fail{0};\n"
+                          "static std::atomic<uint64_t> g_fc3_xma_pcm_nz{0};\n"
+                          "static std::atomic<uint64_t> g_fc3_xma_err4{0};\n"
+                          "static std::atomic<uint64_t> g_fc3_xma_ov0_empty{0};\n"
+                      )
+                      with open(xma_ctx_path, "w", encoding="utf-8") as f:
+                          f.write(xm3)
+                      xma_diag_patched = True
+                      msg = "[PATCH-SDK-FC3] src/kernel/xma/context.cpp: armed [FC3-XMA-STATS] & [FC3-XMA-ERR4] decoder telemetry"
+                      print(msg)
+                      sdk_fc3_log.append(msg + "\n")
+          if not xma_diag_patched:
+              print("::warning title=Patch inactive::xma/context.cpp telemetry patch matched 0 sites")
+
+          assert asys_patched and apu_reg_patched and volmask_patched and xma_diag_patched, f"FATAL: FC3 audio/XMA patches not applied (asys={asys_patched}, apu_reg={apu_reg_patched}, volmask={volmask_patched}, xma_diag={xma_diag_patched})!"
 
           assert shield_patched, "FATAL: FC3_FAULT_SHIELD was NOT injected into src/base/crash_posix.cpp::ReporterSignalHandler!"
 
@@ -4079,7 +4271,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v10-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v12-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Restore cached A19 XeniOS Metal driver for Far Cry 3
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -4088,7 +4280,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v5-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v6-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -4180,11 +4372,17 @@ jobs:
               echo "[XENIOS] Patch $bn applied via patch --fuzz=3" | tee -a build_logs/opt_audit.log
               FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
             else
-              echo "[XENIOS-PATCH-FAIL] Patch $bn failed on $CUR_SHORT!" | tee -a build_logs/opt_audit.log
-              if [ "$TARGET_REF" = "HEAD" ]; then
-                exit 42
+              if [ "$bn" = "anisotropic-cap.patch" ]; then
+                echo "[XENIOS-PATCH-SKIP] Optional $bn skipped on $CUR_SHORT (anisotropic_override controlled via CVAR/NSUserDefaults)" | tee -a build_logs/opt_audit.log
+                FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
+              else
+                echo "[XENIOS-PATCH-FAIL] Patch $bn failed on $CUR_SHORT!" | tee -a build_logs/opt_audit.log
+                if [ "$TARGET_REF" = "HEAD" ]; then
+                  exit 42
+                fi
+                echo "::warning::Patch $bn skipped on fallback $CUR_SHORT"
+                FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
               fi
-              echo "::warning::Patch $bn skipped on fallback $CUR_SHORT"
             fi
           done
           echo "Pre-applied Metal patches: $FC3_APPLIED_PATCHES"
@@ -4662,7 +4860,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v5-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v6-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}

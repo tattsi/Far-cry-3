@@ -1893,6 +1893,29 @@ jobs:
 
                   if need_xa and "DEFINE_REX_FUNC(sub_836BF4C0)" in ch and "dump_836BF4C0" not in fc3_boot_patched:
                       xa_cb_dump.append(f"=== sub_836BF4C0 ({os.path.basename(cf)}, {len(ch)} bytes) ===\n{ch[:10000]}\n")
+                      if "__imp__KeWaitForMultipleObjects(ctx, base);" in ch:
+                          tr_wait = (
+                              "__imp__KeWaitForMultipleObjects(ctx, base);\n"
+                              "  if (ctx.r3.u32 != 1u) {\n"
+                              "    static std::atomic<uint32_t> _fc3_wfail{0};\n"
+                              "    const uint32_t _wn = _fc3_wfail.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                              "    if (_wn <= 16u || (_wn % 1000u) == 0u) {\n"
+                              "      const u32 _obj = ctx.r31.u32;\n"
+                              "      const u32 _drv = (_obj >= 0x40000000u) ? REX_LOAD_U32(_obj + 68) : 0u;\n"
+                              "      const u32 _ev0 = (_obj >= 0x40000000u) ? REX_LOAD_U32(_obj + 84) : 0u;\n"
+                              "      const u32 _ev1 = (_obj >= 0x40000000u) ? REX_LOAD_U32(_obj + 80) : 0u;\n"
+                              "      const u64 _cnt = (_obj >= 0x40000000u) ? REX_LOAD_U64(_obj + 88) : 0ULL;\n"
+                              "      char _wb[224];\n"
+                              "      std::snprintf(_wb, sizeof(_wb), \"[FC3-AUDIO WaitSkip #%u] wait_ret=0x%08X obj=0x%08X drv=0x%08X stop_ev=0x%08X ready_ev=0x%08X cnt=%llu\",\n"
+                              "                    static_cast<unsigned>(_wn), static_cast<unsigned>(ctx.r3.u32), static_cast<unsigned>(_obj),\n"
+                              "                    static_cast<unsigned>(_drv), static_cast<unsigned>(_ev0), static_cast<unsigned>(_ev1),\n"
+                              "                    static_cast<unsigned long long>(_cnt));\n"
+                              "      Fc3LogGameInfo(_wb);\n"
+                              "    }\n"
+                              "  }"
+                          )
+                          ch = ch.replace("__imp__KeWaitForMultipleObjects(ctx, base);", tr_wait, 1)
+                          need_watch_headers = True
                       fc3_boot_patched.add("dump_836BF4C0")
 
                   if need_vdswap and "__imp__VdSwap(" in ch:
@@ -4111,7 +4134,7 @@ jobs:
                   )
                   xa1, n_vm = pat_vm.subn(
                       r'\1const u32 _fc3_slot = \2.GetGuestAddress() & 63u;\n'
-                      r'  static const bool _fc3_vm_en = []() { const char* e = std::getenv("FC3_AUDIO_VOLMASK"); return !(e && e[0] == \'0\'); }();\n'
+                      r'  static const bool _fc3_vm_en = []() { const char* e = std::getenv("FC3_AUDIO_VOLMASK"); return !(e && e[0] == 48); }();\n'
                       r'  *\3 = (_fc3_vm_en && g_fc3_volmask_dirty[_fc3_slot].exchange(false, std::memory_order_acq_rel)) ? 0xFFFFFFFFu : 0u;',
                       xatxt,
                       count=1

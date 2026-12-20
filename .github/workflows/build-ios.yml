@@ -1,3 +1,4 @@
+# Far Cry 3 iOS A19 Workflow (lc-v14: UAF fix + 0x83FB3C30 mutex + MmAllocEx exact-range fix)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -1423,6 +1424,7 @@ jobs:
               need_watch_headers = False
               need_mman_headers = False
               need_ke_reset_decl = False
+              need_mm_free_decl = False
 
               for ch in chunks:
                   if need_ce50 and "DEFINE_REX_FUNC(sub_8363CE50)" in ch and "sub_8363CE50" not in fc3_boot_patched:
@@ -1693,24 +1695,45 @@ jobs:
                               f"{ind}      ctx.r7.u64 = (_mx >= 0x1000u) ? static_cast<u64>(_mx - 0x1000u) : 0ULL;\n"
                               f"{ind}    }}\n"
                               f"{ind}  }}\n"
+                              f"{ind}  const u32 _adj_sz = (_sz + 0xFFFu) & ~0xFFFu;\n"
+                              f"{ind}  const bool _exact_rng = (_shift && _mn > 0u && _mx != 0xFFFFFFFFu && _mx >= _mn && (_mx - _mn) < 0x100000u);\n"
+                              f"{ind}  auto _in_req = [&](u32 va) noexcept -> bool {{\n"
+                              f"{ind}    if (va == 0u || _adj_sz == 0u) return false;\n"
+                              f"{ind}    const u32 tp = (va >= 0xE0000000u) ? ((va - 0xE0000000u) + 0x1000u) : (va & 0x1FFFFFFFu);\n"
+                              f"{ind}    return (tp >= _mn) && (tp + _adj_sz - 1u <= _mx);\n"
+                              f"{ind}  }};\n"
+                              f"{ind}  auto _free_wrong = [&](u32 va) noexcept {{\n"
+                              f"{ind}    if (va == 0u) return;\n"
+                              f"{ind}    PPCContext _fctx = ctx;\n"
+                              f"{ind}    _fctx.r3.u64 = _fl; _fctx.r4.u64 = va;\n"
+                              f"{ind}    __imp__MmFreePhysicalMemory(_fctx, base);\n"
+                              f"{ind}  }};\n"
                               f"{ind}  __imp__MmAllocatePhysicalMemoryEx(ctx, base);\n"
+                              f"{ind}  if (_exact_rng && ctx.r3.u32 != 0u && !_in_req(ctx.r3.u32)) {{\n"
+                              f"{ind}    // Shifted range landed outside [min..max] (e.g. #3393 0x0CF1F000 for 0x0CF20000) -> free & reject!\n"
+                              f"{ind}    _free_wrong(ctx.r3.u32);\n"
+                              f"{ind}    ctx.r3.u64 = 0ULL;\n"
+                              f"{ind}  }}\n"
                               f"{ind}  bool _fb = false;\n"
                               f"{ind}  if (ctx.r3.u32 == 0u && _shift) {{\n"
                               f"{ind}    ctx.r3.u64 = _fl; ctx.r4.u64 = _sz; ctx.r5.u64 = _pr;\n"
                               f"{ind}    ctx.r6.u64 = _mn; ctx.r7.u64 = _mx; ctx.r8.u64 = _al;\n"
                               f"{ind}    __imp__MmAllocatePhysicalMemoryEx(ctx, base);\n"
                               f"{ind}    _fb = true;\n"
+                              f"{ind}    if (_exact_rng && ctx.r3.u32 != 0u && !_in_req(ctx.r3.u32)) {{\n"
+                              f"{ind}      _free_wrong(ctx.r3.u32);\n"
+                              f"{ind}      ctx.r3.u64 = 0ULL;\n"
+                              f"{ind}    }}\n"
                               f"{ind}  }}\n"
                               f"{ind}  bool _lastres = false;\n"
-                              f"{ind}  if (ctx.r3.u32 == 0u && _shift) {{\n"
-                              f"{ind}    // FC3 last resort: exact range is busy -> never hand NULL to the game, take any free range instead\n"
+                              f"{ind}  if (ctx.r3.u32 == 0u && _shift && !_exact_rng) {{\n"
+                              f"{ind}    // Broad pool request only — NEVER substitute an arbitrary address for an exact-address request!\n"
                               f"{ind}    ctx.r3.u64 = _fl; ctx.r4.u64 = _sz; ctx.r5.u64 = _pr;\n"
                               f"{ind}    ctx.r6.u64 = 0ULL; ctx.r7.u64 = 0xFFFFFFFFULL; ctx.r8.u64 = _al;\n"
                               f"{ind}    __imp__MmAllocatePhysicalMemoryEx(ctx, base);\n"
                               f"{ind}    _lastres = (ctx.r3.u32 != 0u);\n"
                               f"{ind}  }}\n"
                               f"{ind}  const u32 _ret = ctx.r3.u32;\n"
-                              f"{ind}  const u32 _adj_sz = (_sz + 0xFFFu) & ~0xFFFu;\n"
                               f"{ind}  const u32 _tphys = (_ret >= 0xE0000000u) ? ((_ret - 0xE0000000u) + 0x1000u) : (_ret & 0x1FFFFFFFu);\n"
                               f"{ind}  const bool _bad_rng = (_shift && _ret != 0u && _adj_sz > 0u && (_tphys < _mn || (_tphys + _adj_sz - 1u) > _mx));\n"
                               f"{ind}  const u32 _wo = Fc3WatchGetO16();\n"
@@ -1750,6 +1773,7 @@ jobs:
                       if n_m > 0:
                           mm_alloc_ex_sites += n_m
                           need_watch_headers = True
+                          need_mm_free_decl = True
 
                   if need_mm_fr and "__imp__MmFreePhysicalMemory(" in ch:
                       def repl_mm_fr(m):
@@ -1847,6 +1871,7 @@ jobs:
                           blk = (
                               f"{ind}{{\n"
                               f"{ind}  const u32 _idx = ctx.r3.u32, _lr = static_cast<u32>(ctx.lr);\n"
+                              f"{ind}  if (auto _u = reinterpret_cast<void(*)(uint32_t)>(::dlsym(RTLD_DEFAULT, \"Fc3ApuClientUnreg\"))) _u(_idx);\n"
                               f"{ind}  __imp__XAudioUnregisterRenderDriverClient(ctx, base);\n"
                               f"{ind}  Fc3AudioOnUnreg(_idx, _lr, ctx.r3.u32);\n"
                               f"{ind}}}"
@@ -1989,6 +2014,25 @@ jobs:
                               "  }"
                           )
                           ch = ch.replace("__imp__KeWaitForMultipleObjects(ctx, base);", tr_wait, 1)
+                          if "REX_FUNC_PROLOGUE();" in ch and "if (!ctx.cr6.eq) goto loc_836BF5C0;" in ch and "loc_836BF5A4:" in ch:
+                              ch = ch.replace(
+                                  "REX_FUNC_PROLOGUE();",
+                                  "REX_FUNC_PROLOGUE();\n"
+                                  "  static std::mutex _fc3_mix_buf_mtx;\n"
+                                  "  std::unique_lock<std::mutex> _fc3_mix_lk(_fc3_mix_buf_mtx, std::defer_lock);",
+                                  1
+                              )
+                              ch = ch.replace(
+                                  "if (!ctx.cr6.eq) goto loc_836BF5C0;",
+                                  "if (!ctx.cr6.eq) goto loc_836BF5C0;\n"
+                                  "  _fc3_mix_lk.lock();",
+                                  1
+                              )
+                              ch = ch.replace(
+                                  "loc_836BF5A4:",
+                                  "  if (_fc3_mix_lk.owns_lock()) _fc3_mix_lk.unlock();\nloc_836BF5A4:",
+                                  1
+                              )
                           need_watch_headers = True
                       fc3_boot_patched.add("dump_836BF4C0")
 
@@ -2158,7 +2202,7 @@ jobs:
                   if need_thread_headers:
                       hdrs.extend(["#include <chrono>", "#include <cstdlib>", "#include <thread>"])
                   if need_watch_headers:
-                      hdrs.extend(["#include <atomic>", "#include <cstdio>", "#include <cstdlib>", "#include <cstring>", "#include <dlfcn.h>"])
+                      hdrs.extend(["#include <atomic>", "#include <cstdio>", "#include <cstdlib>", "#include <cstring>", "#include <dlfcn.h>", "#include <mutex>"])
                   if need_mman_headers:
                       hdrs.extend(["#include <sys/mman.h>"])
                   hdr_blk = "\n".join(sorted(set(hdrs))) + "\n"
@@ -2174,6 +2218,8 @@ jobs:
                       )
                   if need_ke_reset_decl and ke_reset_sym:
                       hdr_blk += f"DECLARE_REX_FUNC({ke_reset_sym});\n"
+                  if need_mm_free_decl:
+                      hdr_blk += "DECLARE_REX_FUNC(__imp__MmFreePhysicalMemory);\n"
                   top_incs = list(re.finditer(r'(?m)^#include\s+.*$', out_cf[:2048]))
                   if top_incs:
                       ins_p = top_incs[-1].end()
@@ -2908,7 +2954,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v13-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v14-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build A19 ReXGlue 0.13.1 iOS runtime
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && steps.cache-rexglue-fc3.outputs.cache-hit != 'true' }}
@@ -4333,39 +4379,54 @@ jobs:
                       body = [
                           "{",
                           "  Fc3ClientRunner& fc3r = g_fc3_runners[index & 63u];",
+                          "  bool fc3_enq = false;",
                           "  {",
                           "    std::lock_guard<std::mutex> fc3lk(fc3r.m);",
-                          "    fc3r.cb = client_callback;",
-                          "    fc3r.arg = client_callback_arg;",
-                          "    ++fc3r.pending;",
+                          "    if (fc3r.active) {",
+                          "      fc3r.cb = client_callback;",
+                          "      fc3r.arg = client_callback_arg;",
+                          "      if (fc3r.pending == 0u) {",
+                          "        fc3r.pending = 1u;  // Cap at 1: never pile up 3000 stale UAF callbacks while blocked!",
+                          "        fc3_enq = true;",
+                          "      }",
+                          "    }",
                           "  }",
-                          "  if (!fc3r.started.exchange(true)) {",
+                          "  if (fc3_enq && !fc3r.started.exchange(true)) {",
                           "    auto fc3thread = std::make_unique<KernelThread>(",
                           "        runtime_, 128 * 1024, 0, [this, fc3idx = static_cast<unsigned>(index & 63u)]() {",
                           "          Fc3ClientRunner& rr = g_fc3_runners[fc3idx];",
                           "          while (worker_running_) {",
                           "            uint32_t cb = 0;",
                           "            uint32_t arg = 0;",
+                          "            [[maybe_unused]] uint64_t my_gen = 0;",
                           "            {",
                           "              std::unique_lock<std::mutex> lk(rr.m);",
                           "              rr.cv.wait_for(lk, std::chrono::milliseconds(200),",
-                          "                             [&] { return rr.pending > 0 || !worker_running_; });",
-                          "              if (rr.pending == 0) {",
+                          "                             [&] { return (rr.active && rr.pending > 0u) || !worker_running_; });",
+                          "              if (!worker_running_ || !rr.active || rr.pending == 0u) {",
                           "                continue;",
                           "              }",
-                          "              --rr.pending;",
+                          "              rr.pending = 0u;",
                           "              cb = rr.cb;",
                           "              arg = rr.arg;",
+                          "              my_gen = rr.gen;",
+                          "              if (cb != 0u && arg != 0u) rr.in_callback = true;",
                           "            }",
+                          "            if (cb == 0u || arg == 0u) continue;",
                           "            u64 fc3args[] = {arg};",
                           "            const auto fc3t0 = std::chrono::steady_clock::now();",
                           "            StateOf(runtime_).GetFunctionDispatcher()->Execute(",
                           "                KernelThread::GetCallingThread()->GetThreadState(), cb, fc3args,",
                           "                std::size(fc3args));",
+                          "            {",
+                          "              std::lock_guard<std::mutex> dlk(rr.m);",
+                          "              rr.in_callback = false;",
+                          "            }",
+                          "            rr.done_cv.notify_all();",
                           "            const auto fc3ms = std::chrono::duration_cast<std::chrono::milliseconds>(",
                           "                                   std::chrono::steady_clock::now() - fc3t0).count();",
                           "            if (fc3ms >= 250) {",
-                          '              REXAPU_WARN("[FC3-AUDIO CB blocked] slot={} cb=0x{:08X} arg=0x{:08X} took={} ms (worker NOT blocked)", fc3idx, cb, arg, static_cast<long long>(fc3ms));',
+                          '              REXAPU_WARN("[FC3-AUDIO CB blocked] slot={} gen={} cb=0x{:08X} arg=0x{:08X} took={} ms (worker NOT blocked)", fc3idx, my_gen, cb, arg, static_cast<long long>(fc3ms));',
                           "            }",
                           "          }",
                           "          return 0;",
@@ -4377,9 +4438,7 @@ jobs:
                           "      fc3r.started.store(false);",
                           "      {",
                           "        std::lock_guard<std::mutex> fc3lk(fc3r.m);",
-                          "        if (fc3r.pending > 0) {",
-                          "          --fc3r.pending;",
-                          "        }",
+                          "        fc3r.pending = 0u;",
                           "      }",
                           "      u64 args[] = {client_callback_arg};",
                           "      StateOf(runtime_).GetFunctionDispatcher()->Execute(",
@@ -4387,7 +4446,7 @@ jobs:
                           "          std::size(args));",
                           "    }",
                           "  }",
-                          "  fc3r.cv.notify_one();",
+                          "  if (fc3_enq) fc3r.cv.notify_one();",
                           "}",
                       ]
                       return "".join(ind + ln + "\n" for ln in body)
@@ -4396,8 +4455,11 @@ jobs:
                       ind = m.group(1)
                       lines = [
                           "{",
-                          "  std::lock_guard<std::mutex> fc3rl(g_fc3_runners[index & 63u].m);",
-                          "  g_fc3_runners[index & 63u].pending = 0;",
+                          "  Fc3ClientRunner& fc3rr = g_fc3_runners[index & 63u];",
+                          "  std::lock_guard<std::mutex> fc3rl(fc3rr.m);",
+                          "  fc3rr.active = true;",
+                          "  fc3rr.pending = 0u;",
+                          "  ++fc3rr.gen;",
                           "}",
                       ]
                       return m.group(0) + "".join(ind + ln + "\n" for ln in lines)
@@ -4405,6 +4467,9 @@ jobs:
                   t1, n_ex = pat_exec.subn(_repl_exec, ttxt, count=1)
                   t2, n_rs = pat_regfree2.subn(_repl_reset, t1, count=1)
                   if n_ex == 1 and n_rs == 1:
+                      # Also deactivate slot directly inside UnregisterClient if signature matches
+                      pat_unreg_fn = re.compile(r'(void\s+[A-Za-z0-9_:]*UnregisterClient\s*\(\s*(?:size_t|u32|uint32_t)\s+(\w+)\s*\)\s*\{)')
+                      t2, _n_ur = pat_unreg_fn.subn(r'\1\n  Fc3ApuClientUnreg(static_cast<uint32_t>(\2));', t2, count=1)
                       t2 = insert_top_level_unconditional(
                           t2,
                           "#include <atomic>\n#include <chrono>\n#include <condition_variable>\n#include <cstdint>\n"
@@ -4412,12 +4477,25 @@ jobs:
                           "struct Fc3ClientRunner {\n"
                           "  std::mutex m;\n"
                           "  std::condition_variable cv;\n"
+                          "  std::condition_variable done_cv;\n"
                           "  uint32_t cb = 0;\n"
                           "  uint32_t arg = 0;\n"
                           "  uint32_t pending = 0;\n"
+                          "  uint64_t gen = 0;\n"
+                          "  bool active = false;\n"
+                          "  bool in_callback = false;\n"
                           "  std::atomic<bool> started{false};\n"
                           "};\n"
                           "static Fc3ClientRunner g_fc3_runners[64];\n"
+                          "extern \"C\" __attribute__((visibility(\"default\"))) void Fc3ApuClientUnreg(uint32_t idx) noexcept {\n"
+                          "  Fc3ClientRunner& r = g_fc3_runners[idx & 63u];\n"
+                          "  std::unique_lock<std::mutex> lk(r.m);\n"
+                          "  r.active = false;\n"
+                          "  r.pending = 0u;\n"
+                          "  ++r.gen;\n"
+                          "  r.cv.notify_all();\n"
+                          "  r.done_cv.wait_for(lk, std::chrono::milliseconds(100), [&] { return !r.in_callback; });\n"
+                          "}\n"
                       )
                       with open(apu_cpp_path, "w", encoding="utf-8") as f:
                           f.write(t2)
@@ -4490,7 +4568,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v13-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v14-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Restore cached A19 XeniOS Metal driver for Far Cry 3
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}

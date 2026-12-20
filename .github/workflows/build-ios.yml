@@ -1422,6 +1422,7 @@ jobs:
               need_fiber_headers = False
               need_watch_headers = False
               need_mman_headers = False
+              need_ke_reset_decl = False
 
               for ch in chunks:
                   if need_ce50 and "DEFINE_REX_FUNC(sub_8363CE50)" in ch and "sub_8363CE50" not in fc3_boot_patched:
@@ -1836,6 +1837,8 @@ jobs:
                       if n_m > 0:
                           xa_reg_sites += n_m
                           need_watch_headers = True
+                          if ke_reset_sym:
+                              need_ke_reset_decl = True
 
                   if need_xa and "__imp__XAudioUnregisterRenderDriverClient(" in ch:
                       xa_cb_dump.append(f"=== XAudioUnreg caller ({os.path.basename(cf)}, {len(ch)} bytes) ===\n{ch[:8000]}\n")
@@ -1853,6 +1856,17 @@ jobs:
                       if n_m > 0:
                           xa_unreg_sites += n_m
                           need_watch_headers = True
+                          if "REX_STORE_U32(ctx.r11.u32 + 4, ctx.r30.u32);" in ch and ke_reset_sym:
+                              ch = ch.replace(
+                                  "REX_STORE_U32(ctx.r11.u32 + 4, ctx.r30.u32);",
+                                  "REX_STORE_U32(ctx.r11.u32 + 4, ctx.r30.u32);\n"
+                                  "  if (ctx.r30.u32 == 0u && ctx.r11.u32 >= 0x40000000u && ctx.r11.u32 < 0xFFF00000u) {\n"
+                                  "    PPCContext _uctx = ctx; _uctx.r3.u64 = ctx.r11.u32; "
+                                  f"{ke_reset_sym}(_uctx, base);\n"
+                                  "  }",
+                                  1
+                              )
+                              need_ke_reset_decl = True
 
                   if need_xa and "__imp__XAudioSubmitRenderDriverFrame(" in ch:
                       def repl_xa_sub(m):
@@ -2158,9 +2172,12 @@ jobs:
                           'extern "C" void Fc3AudioOnSubmit(uint32_t idx, uint32_t buf, uint32_t lr, uint32_t ret, uint32_t nz, float pk) noexcept;\n'
                           'extern "C" void Fc3AudioOnUnreg(uint32_t idx, uint32_t lr, uint32_t ret) noexcept;\n'
                       )
-                  m_inc = re.search(r'(?m)^#include\s+.*$', out_cf)
-                  if m_inc:
-                      out_cf = out_cf[:m_inc.end()] + "\n" + hdr_blk + out_cf[m_inc.end():]
+                  if need_ke_reset_decl and ke_reset_sym:
+                      hdr_blk += f"DECLARE_REX_FUNC({ke_reset_sym});\n"
+                  top_incs = list(re.finditer(r'(?m)^#include\s+.*$', out_cf[:2048]))
+                  if top_incs:
+                      ins_p = top_incs[-1].end()
+                      out_cf = out_cf[:ins_p] + "\n" + hdr_blk + out_cf[ins_p:]
                   else:
                       out_cf = hdr_blk + out_cf
               with open(cf, "w", encoding="utf-8") as f:

@@ -1380,6 +1380,15 @@ jobs:
 
           pat_mm_ex = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmAllocatePhysicalMemoryEx\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
           pat_mm_fr = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__MmFreePhysicalMemory\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
+          ke_reset_sym = None
+          for _khf in sorted(glob.glob(os.path.join(gen_dir, "*.h"))):
+              _kht = open(_khf, encoding="utf-8", errors="ignore").read()
+              if "__imp__KeResetEvent" in _kht:
+                  ke_reset_sym = "__imp__KeResetEvent"
+                  break
+              if "__imp__KeClearEvent" in _kht and not ke_reset_sym:
+                  ke_reset_sym = "__imp__KeClearEvent"
+          fc3_log.append(f"[FC3-AUDIO-FIX] Detected kernel event reset import in generated headers: {ke_reset_sym}\n")
           pat_xa_reg = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__XAudioRegisterRenderDriverClient\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
           pat_xa_unreg = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__XAudioUnregisterRenderDriverClient\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
           pat_xa_sub = re.compile(r'([ \t]*)(REX_MUSTTAIL\s+return\s+)?__imp__XAudioSubmitRenderDriverFrame\s*\(\s*ctx\s*,\s*base\s*\)\s*;')
@@ -1763,13 +1772,59 @@ jobs:
                           need_mman_headers = True
 
                   if need_xa and "__imp__XAudioRegisterRenderDriverClient(" in ch:
+                      xa_cb_dump.append(f"=== XAudioReg caller ({os.path.basename(cf)}, {len(ch)} bytes) ===\n{ch[:8000]}\n")
                       def repl_xa_reg(m):
                           ind, is_tail = m.group(1), bool(m.group(2))
+                          if ke_reset_sym:
+                              reset_stmt = (
+                                  f"{ind}      PPCContext _rctx = ctx;\n"
+                                  f"{ind}      _rctx.r3.u64 = _sev;\n"
+                                  f"{ind}      {ke_reset_sym}(_rctx, base);\n"
+                                  f"{ind}      _prev = _rctx.r3.u32;\n"
+                              )
+                          else:
+                              reset_stmt = (
+                                  f"{ind}      using _KeRstFn = void (*)(PPCContext&, uint8_t*);\n"
+                                  f"{ind}      static _KeRstFn _rst_fn = []() -> _KeRstFn {{\n"
+                                  f"{ind}        if (void* p = ::dlsym(RTLD_DEFAULT, \"__imp__KeResetEvent\")) return reinterpret_cast<_KeRstFn>(p);\n"
+                                  f"{ind}        if (void* p = ::dlsym(RTLD_DEFAULT, \"__imp__KeClearEvent\")) return reinterpret_cast<_KeRstFn>(p);\n"
+                                  f"{ind}        return nullptr;\n"
+                                  f"{ind}      }}();\n"
+                                  f"{ind}      if (_rst_fn) {{\n"
+                                  f"{ind}        PPCContext _rctx = ctx;\n"
+                                  f"{ind}        _rctx.r3.u64 = _sev;\n"
+                                  f"{ind}        _rst_fn(_rctx, base);\n"
+                                  f"{ind}        _prev = _rctx.r3.u32;\n"
+                                  f"{ind}      }}\n"
+                              )
                           blk = (
                               f"{ind}{{\n"
                               f"{ind}  const u32 _info = ctx.r3.u32, _outp = ctx.r4.u32, _lr = static_cast<u32>(ctx.lr);\n"
                               f"{ind}  const u32 _cb = (_info >= 0x40000000u) ? REX_LOAD_U32(_info) : 0u;\n"
                               f"{ind}  const u32 _arg = (_info >= 0x40000000u) ? REX_LOAD_U32(_info + 4) : 0u;\n"
+                              f"{ind}  // FC3 PROLOGUE AUDIO ROOT FIX: UnregClient #1 signals stop_ev=0x40475E04; when RegClient #3/#5\n"
+                              f"{ind}  // reuses the same X_KEVENT address, ReXGlue leaves the host EventObject signaled forever\n"
+                              f"{ind}  // -> 14,000+ WaitSkips (wait_ret=0) & 0 submits in prologue! Reset stop_ev cleanly before RegClient.\n"
+                              f"{ind}  static const bool _fc3_rst_en = []() {{ const char* e = std::getenv(\"FC3_AUDIO_RESET_STOP_EV\"); return !(e && e[0] == 48); }}();\n"
+                              f"{ind}  if (_fc3_rst_en && _cb == 0x836BF6E0u && _arg >= 0x40000000u && _arg < 0xFFF00000u) {{\n"
+                              f"{ind}    const u32 _sev = REX_LOAD_U32(_arg + 84);\n"
+                              f"{ind}    const u32 _rev = REX_LOAD_U32(_arg + 80);\n"
+                              f"{ind}    if (_sev >= 0x40000000u && _sev < 0xFFF00000u) {{\n"
+                              f"{ind}      const u32 _w0 = REX_LOAD_U32(_sev + 0);\n"
+                              f"{ind}      const u32 _w1 = REX_LOAD_U32(_sev + 4);\n"
+                              f"{ind}      const u32 _w2 = REX_LOAD_U32(_sev + 8);\n"
+                              f"{ind}      const u32 _w3 = REX_LOAD_U32(_sev + 12);\n"
+                              f"{ind}      u32 _prev = 0xDEADu;\n"
+                              + reset_stmt +
+                              f"{ind}      const u32 _w1a = REX_LOAD_U32(_sev + 4);\n"
+                              f"{ind}      char _prb[256];\n"
+                              f"{ind}      std::snprintf(_prb, sizeof(_prb), \"[FC3-AUDIO PreReg] obj=0x%08X stop_ev=0x%08X ready_ev=0x%08X hdr=[%08X %08X %08X %08X] reset_prev=0x%X w1_after=0x%X\",\n"
+                              f"{ind}                    static_cast<unsigned>(_arg), static_cast<unsigned>(_sev), static_cast<unsigned>(_rev),\n"
+                              f"{ind}                    static_cast<unsigned>(_w0), static_cast<unsigned>(_w1), static_cast<unsigned>(_w2), static_cast<unsigned>(_w3),\n"
+                              f"{ind}                    static_cast<unsigned>(_prev), static_cast<unsigned>(_w1a));\n"
+                              f"{ind}      Fc3LogGameInfo(_prb);\n"
+                              f"{ind}    }}\n"
+                              f"{ind}  }}\n"
                               f"{ind}  __imp__XAudioRegisterRenderDriverClient(ctx, base);\n"
                               f"{ind}  const u32 _ret = ctx.r3.u32;\n"
                               f"{ind}  const u32 _idx = (_outp >= 0x40000000u) ? REX_LOAD_U32(_outp) : 0xFFFFFFFFu;\n"
@@ -1783,6 +1838,7 @@ jobs:
                           need_watch_headers = True
 
                   if need_xa and "__imp__XAudioUnregisterRenderDriverClient(" in ch:
+                      xa_cb_dump.append(f"=== XAudioUnreg caller ({os.path.basename(cf)}, {len(ch)} bytes) ===\n{ch[:8000]}\n")
                       def repl_xa_unreg(m):
                           ind, is_tail = m.group(1), bool(m.group(2))
                           blk = (
@@ -2088,7 +2144,7 @@ jobs:
                   if need_thread_headers:
                       hdrs.extend(["#include <chrono>", "#include <cstdlib>", "#include <thread>"])
                   if need_watch_headers:
-                      hdrs.extend(["#include <atomic>", "#include <cstdio>", "#include <cstdlib>", "#include <cstring>"])
+                      hdrs.extend(["#include <atomic>", "#include <cstdio>", "#include <cstdlib>", "#include <cstring>", "#include <dlfcn.h>"])
                   if need_mman_headers:
                       hdrs.extend(["#include <sys/mman.h>"])
                   hdr_blk = "\n".join(sorted(set(hdrs))) + "\n"
@@ -2585,13 +2641,13 @@ jobs:
                   NSString* existingCfg = [fm fileExistsAtPath:envPath]
                       ? [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil]
                       : nil;
-                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V16"]) {{
+                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V17"]) {{
                     if (existingCfg.length > 0) {{
                       NSString* bakPath = [docDir stringByAppendingPathComponent:@"fc3_env.bak.txt"];
                       [existingCfg writeToFile:bakPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }}
                     NSString* defCfg =
-                        @"# FC3_CFG_V16 — Far Cry 3 iOS A19 Config\\n"
+                        @"# FC3_CFG_V17 — Far Cry 3 iOS A19 Config (Prologue Audio Fix + Metal ROV)\\n"
                          "# Разрешение рендера (меняется без пересборки):\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
@@ -2613,13 +2669,13 @@ jobs:
                          "FC3_GPUWAIT_YIELD=1\\n"
                          "FC3_IGNORE_NULL_CALL=1\\n"
                          "FC3_FAULT_SHIELD=1\\n"
-                         "# --- Опциональные флаги XeniOS Metal (раскомментируй по одному для A/B-теста) ---\\n"
-                         "#--gpu_allow_invalid_upload_range=true\\n"
+                         "# --- Точный Metal EDRAM-рендер для Dunia 2 (A19 Raster Order Groups) ---\\n"
+                         "--render_target_path=rov\\n"
+                         "# --- Доп. опции точности глубины/памяти (раскомментируй по одной, если нужно) ---\\n"
                          "#--clear_memory_page_state=true\\n"
-                         "#--readback_resolve=true\\n"
-                         "#--depth_bias_shader_offset=false\\n"
-                         "#--depth_float24_convert_in_pixel_shader=false\\n"
-                         "#--depth_float24_round=false\\n";
+                         "#--depth_float24_convert_in_pixel_shader=true\\n"
+                         "#--depth_float24_round=true\\n"
+                         "#--depth_bias_shader_offset=true\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                   NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
@@ -2669,7 +2725,7 @@ jobs:
                   const char* scW = getenv("FC3_RES_WIDTH") ?: "1280";
                   const char* scH = getenv("FC3_RES_HEIGHT") ?: "720";
                   const char* scFlags = getenv("FC3_METAL_FLAGS") ?: "";
-                  NSString* scSig = [NSString stringWithFormat:@"v16|fp16=%s|res=%sx%s|flags=%s", scFp16, scW, scH, scFlags];
+                  NSString* scSig = [NSString stringWithFormat:@"v17|fp16=%s|res=%sx%s|flags=%s", scFp16, scW, scH, scFlags];
                   NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
                   NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
                   if (!scPrev || ![scPrev isEqualToString:scSig]) {{
@@ -4307,7 +4363,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v6-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v7-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -4399,8 +4455,8 @@ jobs:
               echo "[XENIOS] Patch $bn applied via patch --fuzz=3" | tee -a build_logs/opt_audit.log
               FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
             else
-              if [ "$bn" = "anisotropic-cap.patch" ]; then
-                echo "[XENIOS-PATCH-SKIP] Optional $bn skipped on $CUR_SHORT (anisotropic_override controlled via CVAR/NSUserDefaults)" | tee -a build_logs/opt_audit.log
+              if [ "$bn" = "anisotropic-cap.patch" ] || [ "$bn" = "edram-ranges-from-scissor.patch" ] || [ "$bn" = "xenos-sample-positions.patch" ]; then
+                echo "[XENIOS-PATCH-SKIP] Optional $bn skipped on $CUR_SHORT (not needed for FC3 safe profile / upstreamed)" | tee -a build_logs/opt_audit.log
                 FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
               else
                 echo "[XENIOS-PATCH-FAIL] Patch $bn failed on $CUR_SHORT!" | tee -a build_logs/opt_audit.log
@@ -4887,7 +4943,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v6-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v7-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}

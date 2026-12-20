@@ -2658,13 +2658,13 @@ jobs:
                   NSString* existingCfg = [fm fileExistsAtPath:envPath]
                       ? [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil]
                       : nil;
-                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V17"]) {{
+                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V18"]) {{
                     if (existingCfg.length > 0) {{
                       NSString* bakPath = [docDir stringByAppendingPathComponent:@"fc3_env.bak.txt"];
                       [existingCfg writeToFile:bakPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }}
                     NSString* defCfg =
-                        @"# FC3_CFG_V17 — Far Cry 3 iOS A19 Config (Prologue Audio Fix + Metal ROV)\\n"
+                        @"# FC3_CFG_V18 — Far Cry 3 iOS A19 Config (Prologue Audio Fix + Metal ROV)\\n"
                          "# Разрешение рендера (меняется без пересборки):\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
@@ -2686,8 +2686,9 @@ jobs:
                          "FC3_GPUWAIT_YIELD=1\\n"
                          "FC3_IGNORE_NULL_CALL=1\\n"
                          "FC3_FAULT_SHIELD=1\\n"
-                         "# --- Точный Metal EDRAM-рендер для Dunia 2 (A19 Raster Order Groups) ---\\n"
-                         "--render_target_path=rov\\n"
+                         "# --- render_target_path=rov/accuracy на Metal НЕ работает (бэкенд всегда host RT), убрано ---\\n"
+                         "# --- Артефакты: по описанию XeniOS async-компиляция шейдеров даёт кратковременные артефакты (оверлей Building shaders) ---\\n"
+                         "--async_shader_compilation=false\\n"
                          "# --- Доп. опции точности глубины/памяти (раскомментируй по одной, если нужно) ---\\n"
                          "#--clear_memory_page_state=true\\n"
                          "#--depth_float24_convert_in_pixel_shader=true\\n"
@@ -2907,7 +2908,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v12-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v13-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Clone, patch & build A19 ReXGlue 0.13.1 iOS runtime
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && steps.cache-rexglue-fc3.outputs.cache-hit != 'true' }}
@@ -4309,6 +4310,124 @@ jobs:
           if not xma_diag_patched:
               print("::warning title=Patch inactive::xma/context.cpp telemetry patch matched 0 sites")
 
+          # 4l. FC3 AUDIO ROOT FIX: the guest render-driver callback (0x836BF6E0) can BLOCK inside the game
+          #     (KeWaitForMultipleObjects on stop_ev/ready_ev in sub_836BF4C0). Upstream runs every callback inline on the ONE
+          #     "Audio Worker" thread, so a single blocked client freezes ALL clients. Logs of the previous build prove it:
+          #     main stream 1000 callbacks took 19 s / 73 s instead of 5.3 s exactly while the 2nd client lived
+          #     (13.7 s and 68 s), and [FC3-AUDIO WaitSkip] fired on the worker thread at that client's UnregClient.
+          #     Fix: one dedicated KernelThread per client slot; the worker only dispatches, it never blocks.
+          apu_thr_patched = False
+          if os.path.isfile(apu_cpp_path):
+              ttxt = open(apu_cpp_path, encoding="utf-8", errors="replace").read()
+              if "g_fc3_runners" not in ttxt:
+                  pat_exec = re.compile(
+                      r'([ \t]*)u64 args\[\] = \{client_callback_arg\};[ \t]*\n'
+                      r'[ \t]*StateOf\(runtime_\)\.GetFunctionDispatcher\(\)->Execute\(\s*'
+                      r'KernelThread::GetCallingThread\(\)->GetThreadState\(\),\s*client_callback,\s*args,\s*'
+                      r'std::size\(args\)\);[ \t]*\n'
+                  )
+                  pat_regfree2 = re.compile(r'([ \t]*)(\*free = \{\*stream, callback, callback_arg, ptr, true\};[ \t]*\n)')
+
+                  def _repl_exec(m):
+                      ind = m.group(1)
+                      body = [
+                          "{",
+                          "  Fc3ClientRunner& fc3r = g_fc3_runners[index & 63u];",
+                          "  {",
+                          "    std::lock_guard<std::mutex> fc3lk(fc3r.m);",
+                          "    fc3r.cb = client_callback;",
+                          "    fc3r.arg = client_callback_arg;",
+                          "    ++fc3r.pending;",
+                          "  }",
+                          "  if (!fc3r.started.exchange(true)) {",
+                          "    auto fc3thread = std::make_unique<KernelThread>(",
+                          "        runtime_, 128 * 1024, 0, [this, fc3idx = static_cast<unsigned>(index & 63u)]() {",
+                          "          Fc3ClientRunner& rr = g_fc3_runners[fc3idx];",
+                          "          while (worker_running_) {",
+                          "            uint32_t cb = 0;",
+                          "            uint32_t arg = 0;",
+                          "            {",
+                          "              std::unique_lock<std::mutex> lk(rr.m);",
+                          "              rr.cv.wait_for(lk, std::chrono::milliseconds(200),",
+                          "                             [&] { return rr.pending > 0 || !worker_running_; });",
+                          "              if (rr.pending == 0) {",
+                          "                continue;",
+                          "              }",
+                          "              --rr.pending;",
+                          "              cb = rr.cb;",
+                          "              arg = rr.arg;",
+                          "            }",
+                          "            u64 fc3args[] = {arg};",
+                          "            const auto fc3t0 = std::chrono::steady_clock::now();",
+                          "            StateOf(runtime_).GetFunctionDispatcher()->Execute(",
+                          "                KernelThread::GetCallingThread()->GetThreadState(), cb, fc3args,",
+                          "                std::size(fc3args));",
+                          "            const auto fc3ms = std::chrono::duration_cast<std::chrono::milliseconds>(",
+                          "                                   std::chrono::steady_clock::now() - fc3t0).count();",
+                          "            if (fc3ms >= 250) {",
+                          '              REXAPU_WARN("[FC3-AUDIO CB blocked] slot={} cb=0x{:08X} arg=0x{:08X} took={} ms (worker NOT blocked)", fc3idx, cb, arg, static_cast<long long>(fc3ms));',
+                          "            }",
+                          "          }",
+                          "          return 0;",
+                          "        });",
+                          '    fc3thread->SetName("FC3 Audio Client");',
+                          "    auto fc3launched = runtime_.GetThreadRegistry().Launch(std::move(fc3thread));",
+                          "    if (!fc3launched) {",
+                          "      // could not start a client thread: fall back to the old inline call",
+                          "      fc3r.started.store(false);",
+                          "      {",
+                          "        std::lock_guard<std::mutex> fc3lk(fc3r.m);",
+                          "        if (fc3r.pending > 0) {",
+                          "          --fc3r.pending;",
+                          "        }",
+                          "      }",
+                          "      u64 args[] = {client_callback_arg};",
+                          "      StateOf(runtime_).GetFunctionDispatcher()->Execute(",
+                          "          KernelThread::GetCallingThread()->GetThreadState(), client_callback, args,",
+                          "          std::size(args));",
+                          "    }",
+                          "  }",
+                          "  fc3r.cv.notify_one();",
+                          "}",
+                      ]
+                      return "".join(ind + ln + "\n" for ln in body)
+
+                  def _repl_reset(m):
+                      ind = m.group(1)
+                      lines = [
+                          "{",
+                          "  std::lock_guard<std::mutex> fc3rl(g_fc3_runners[index & 63u].m);",
+                          "  g_fc3_runners[index & 63u].pending = 0;",
+                          "}",
+                      ]
+                      return m.group(0) + "".join(ind + ln + "\n" for ln in lines)
+
+                  t1, n_ex = pat_exec.subn(_repl_exec, ttxt, count=1)
+                  t2, n_rs = pat_regfree2.subn(_repl_reset, t1, count=1)
+                  if n_ex == 1 and n_rs == 1:
+                      t2 = insert_top_level_unconditional(
+                          t2,
+                          "#include <atomic>\n#include <chrono>\n#include <condition_variable>\n#include <cstdint>\n"
+                          "#include <memory>\n#include <mutex>\n"
+                          "struct Fc3ClientRunner {\n"
+                          "  std::mutex m;\n"
+                          "  std::condition_variable cv;\n"
+                          "  uint32_t cb = 0;\n"
+                          "  uint32_t arg = 0;\n"
+                          "  uint32_t pending = 0;\n"
+                          "  std::atomic<bool> started{false};\n"
+                          "};\n"
+                          "static Fc3ClientRunner g_fc3_runners[64];\n"
+                      )
+                      with open(apu_cpp_path, "w", encoding="utf-8") as f:
+                          f.write(t2)
+                      apu_thr_patched = True
+                      msg = "[PATCH-SDK-FC3] src/kernel/apu.cpp: per-client audio callback threads (one blocked guest callback no longer freezes the Audio Worker)"
+                      print(msg)
+                      sdk_fc3_log.append(msg + "\n")
+          if not apu_thr_patched:
+              print("::warning title=Patch inactive::apu.cpp per-client callback threads matched 0 sites: prologue audio will still freeze while a client callback blocks")
+
           assert asys_patched and apu_reg_patched and volmask_patched and xma_diag_patched, f"FATAL: FC3 audio/XMA patches not applied (asys={asys_patched}, apu_reg={apu_reg_patched}, volmask={volmask_patched}, xma_diag={xma_diag_patched})!"
 
           assert shield_patched, "FATAL: FC3_FAULT_SHIELD was NOT injected into src/base/crash_posix.cpp::ReporterSignalHandler!"
@@ -4371,7 +4490,7 @@ jobs:
             workspace/fc3-ios/local/rexglue-source/include
             workspace/fc3-ios/local/rexglue-source/thirdparty/sdl3/include
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v12-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
+          key: rexglue-0131-fc3-a19-${{ env.A19_CPU }}-lc-v13-${{ hashFiles('workspace/fc3-ios/runtime-patches/*.patch') }}
 
       - name: Restore cached A19 XeniOS Metal driver for Far Cry 3
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}

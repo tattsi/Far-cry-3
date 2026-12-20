@@ -95,6 +95,10 @@ jobs:
           echo "Detected AppleClang ARM64 CPU target: $A19_CPU ($A19_CPU_FLAG)" | tee -a build_logs/opt_audit.log
           echo "A19_CPU=$A19_CPU" >> "$GITHUB_ENV"
           echo "A19_CPU_FLAG=$A19_CPU_FLAG" >> "$GITHUB_ENV"
+          IOS_SDK_PATH_PROBE=$(xcrun --sdk iphoneos --show-sdk-path 2>/dev/null || echo "")
+          IOS_SDK_MTIME=$(stat -f %m "$IOS_SDK_PATH_PROBE/usr/include/assert.h" 2>/dev/null || echo "0")
+          echo "iOS SDK assert.h mtime: $IOS_SDK_MTIME"
+          echo "IOS_SDK_MTIME=$IOS_SDK_MTIME" >> "$GITHUB_ENV"
 
           uname -a
           sysctl -n hw.ncpu hw.memsize
@@ -4891,9 +4895,9 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: ~/.ccache
-          key: fc3-ccache-v1-${{ env.A19_CPU }}-${{ github.event.inputs.recomp_opt }}-${{ github.run_id }}
+          key: fc3-ccache-v2-${{ env.A19_CPU }}-${{ github.event.inputs.recomp_opt }}-${{ env.IOS_SDK_MTIME }}-${{ github.run_id }}
           restore-keys: |
-            fc3-ccache-v1-${{ env.A19_CPU }}-${{ github.event.inputs.recomp_opt }}-
+            fc3-ccache-v2-${{ env.A19_CPU }}-${{ github.event.inputs.recomp_opt }}-${{ env.IOS_SDK_MTIME }}-
 
       - name: Build standalone Far Cry 3 iOS app (A19 ULTRA-MAX + ccache, no Xenith launcher)
         id: build-fc3-app
@@ -4937,8 +4941,21 @@ jobs:
             JOBS=$NCPU
           fi
           echo "Building standalone Far Cry 3 A19 ($A19_CPU, ${{ github.event.inputs.recomp_opt }}, ${{ github.event.inputs.metal_profile }}) with $JOBS parallel jobs + ccache..."
+          set +e
           cmake --build "$FC3_DIR/local/build-ios" --parallel "$JOBS" \
             2>&1 | tee build_logs/fc3_build.log
+          FC3_BUILD_RC=${PIPESTATUS[0]}
+          set -e
+          if [ "$FC3_BUILD_RC" -ne 0 ] && grep -q "has been modified since the precompiled header" build_logs/fc3_build.log; then
+            echo "[PCH-HEAL] Stale cached PCH detected (runner SDK mtime changed) -> recaching PCH & retrying cleanly..."
+            rm -f "$FC3_DIR"/local/build-ios/ios-cpu/CMakeFiles/wolverine_ios_cpu.dir/cmake_pch.hxx.pch
+            CCACHE_RECACHE=true ninja -C "$FC3_DIR/local/build-ios" \
+              ios-cpu/CMakeFiles/wolverine_ios_cpu.dir/cmake_pch.hxx.pch
+            cmake --build "$FC3_DIR/local/build-ios" --parallel "$JOBS" \
+              2>&1 | tee build_logs/fc3_build.log
+          elif [ "$FC3_BUILD_RC" -ne 0 ]; then
+            exit "$FC3_BUILD_RC"
+          fi
           ccache -s | tee -a build_logs/opt_audit.log || true
           # Умное сохранение ccache: пропускаем 45-сек загрузку 1.5 ГБ, если перекомпилировано <15 файлов!
           MISSES=$(ccache --print-stats 2>/dev/null | awk '$1=="cache_miss"{print $2}' || echo "999")
@@ -4957,7 +4974,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: ~/.ccache
-          key: fc3-ccache-v1-${{ env.A19_CPU }}-${{ github.event.inputs.recomp_opt }}-${{ github.run_id }}
+          key: fc3-ccache-v2-${{ env.A19_CPU }}-${{ github.event.inputs.recomp_opt }}-${{ env.IOS_SDK_MTIME }}-${{ github.run_id }}
 
       - name: Package unsigned standalone FarCry3-iOS.ipa (LiveContainer RPATH + ABI audit)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}

@@ -1,4 +1,4 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v9 Shadow-Acne DepthBias Patch + FC3_CFG_V22 Smooth 30FPS)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v10 Shadow-Acne DepthBias Fix + FC3_CFG_V22)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -4660,7 +4660,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v9-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v10-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -4888,12 +4888,13 @@ jobs:
                   opt_lines.append(f"[PATCH-QOS] Added optional FC3_QOS_BOOST in {cand_rel}::WorkerThreadMain\n")
                   break
           # FC3 SHADOW-ACNE ROOT FIX: intercept MTL::RenderCommandEncoder::setDepthBias(bias, slope, clamp)
-          # Compensates Xenos D24FS8 (20-bit mantissa) -> Metal Depth32Float (23-bit mantissa) 8x ULP gap
-          # ONLY on passes with non-zero guest depth bias / slope scale (shadow maps), with live env tuning!
-          def _fc3_insert_after_top_includes(src_text, snippet):
+          # Only patches dynamic call in metal_command_processor.cc; inserts helper strictly BEFORE the first
+          # top-level `namespace xe` line (immune to late shader-bytecode `#include`s inside nested namespaces!).
+          def _fc3_insert_before_first_ns(src_text, snippet):
               lines = src_text.splitlines(keepends=True)
               pp_depth = 0
-              last_inc = -1
+              brace_depth = 0
+              first_ns = -1
               for idx_l, ln in enumerate(lines):
                   st = ln.lstrip()
                   if st.startswith("#"):
@@ -4901,11 +4902,17 @@ jobs:
                           pp_depth += 1
                       elif re.match(r'^#\s*endif\b', st):
                           pp_depth = max(0, pp_depth - 1)
-                      elif pp_depth == 0 and re.match(r'^#\s*include\b', st):
-                          last_inc = idx_l
-              ins_idx = (last_inc + 1) if last_inc != -1 else 0
-              lines.insert(ins_idx, "\n" + snippet + "\n")
-              return "".join(lines)
+                      continue
+                  if pp_depth == 0 and brace_depth == 0 and re.match(r'^namespace\s+xe\b', st):
+                      first_ns = idx_l
+                      break
+                  brace_depth += ln.count("{") - ln.count("}")
+                  if brace_depth < 0:
+                      brace_depth = 0
+              if first_ns == -1:
+                  raise RuntimeError("Could not locate top-level `namespace xe` in metal_command_processor.cc")
+              lines.insert(first_ns, "\n" + snippet + "\n")
+              return "".join(lines), first_ns + 1
 
           def _fc3_patch_set_depth_bias_calls(src_txt):
               pat_db = re.compile(r'([A-Za-z_][A-Za-z0-9_]*(?:(?:\.|->)[A-Za-z_][A-Za-z0-9_]*(?:\(\))?|\(\))*)\s*->\s*setDepthBias\s*\(')
@@ -4948,7 +4955,7 @@ jobs:
                   if depth == 0 and len(args) == 3:
                       out_parts.append(src_txt[pos:m.start()])
                       out_parts.append(
-                          f"Fc3MetalSetDepthBias(({enc_expr}), static_cast<float>({args[0]}), "
+                          f"::xe::Fc3MetalSetDepthBias(({enc_expr}), static_cast<float>({args[0]}), "
                           f"static_cast<float>({args[1]}), static_cast<float>({args[2]}))"
                       )
                       pos = i + 1
@@ -4957,80 +4964,73 @@ jobs:
               return "".join(out_parts), cnt
 
           db_patched_sites = 0
-          metal_gpu_dir = "deps/XeniOS/src/xenia/gpu/metal"
-          if os.path.isdir(metal_gpu_dir):
-              for dp, _, fns in os.walk(metal_gpu_dir):
-                  for fn in sorted(fns):
-                      if not fn.endswith((".cc", ".cpp", ".mm")):
-                          continue
-                      fp_db = os.path.join(dp, fn)
-                      txt_db = open(fp_db, encoding="utf-8", errors="replace").read()
-                      if "setDepthBias" not in txt_db or "Fc3MetalSetDepthBias" in txt_db:
-                          continue
-                      rel_db = os.path.relpath(fp_db, "deps/XeniOS")
-                      for li, ln in enumerate(txt_db.splitlines(), 1):
-                          if "setDepthBias" in ln or "depth_bias" in ln:
-                              opt_lines.append(f"[DEPTH-BIAS-CTX] {rel_db}:L{li}: {ln.strip()}\n")
-                      new_db, n_db = _fc3_patch_set_depth_bias_calls(txt_db)
-                      if n_db > 0:
-                          log_stmt = (
-                              '      XELOGI("FC3-DEPTH-BIAS #{}: in=({:.6f}, {:.6f}, {:.6f}) -> out=({:.6f}, {:.6f}, {:.6f})",\n'
-                              '             n, bias, slope, clamp, out_bias, out_slope, clamp);\n'
-                          ) if "XELOGI" in txt_db else ""
-                          db_helper = (
-                              "#include <atomic>\n"
-                              "#include <cmath>\n"
-                              "#include <cstdint>\n"
-                              "#include <cstdlib>\n"
-                              "namespace {\n"
-                              "inline float Fc3DbEnvFloat(const char* key, float def_val) noexcept {\n"
-                              "  const char* e = std::getenv(key);\n"
-                              "  if (!e || !*e) return def_val;\n"
-                              "  char* endp = nullptr;\n"
-                              "  float v = std::strtof(e, &endp);\n"
-                              "  if (endp == e || !std::isfinite(v)) return def_val;\n"
-                              "  return v;\n"
-                              "}\n"
-                              "template <typename TEnc>\n"
-                              "inline void Fc3MetalSetDepthBias(const TEnc& enc, float bias, float slope, float clamp) {\n"
-                              "  if (!enc) return;\n"
-                              "  static const float kBiasScale = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_SCALE\", 8.0f);\n"
-                              "  static const float kBiasAdd = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_ADD\", 16.0f);\n"
-                              "  static const float kSlopeScale = Fc3DbEnvFloat(\"FC3_SLOPE_BIAS_SCALE\", 2.5f);\n"
-                              "  static const float kSlopeAdd = Fc3DbEnvFloat(\"FC3_SLOPE_BIAS_ADD\", 0.5f);\n"
-                              "  static const float kBiasSign = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_SIGN\", 1.0f);\n"
-                              "  float out_bias = bias;\n"
-                              "  float out_slope = slope;\n"
-                              "  if (bias != 0.0f || slope != 0.0f) {\n"
-                              "    const float dir = (bias != 0.0f) ? (bias > 0.0f ? 1.0f : -1.0f) : (slope > 0.0f ? 1.0f : -1.0f);\n"
-                              "    out_bias = (bias * kBiasScale + dir * kBiasAdd) * kBiasSign;\n"
-                              "    out_slope = (slope * kSlopeScale + dir * kSlopeAdd) * kBiasSign;\n"
-                              "    static std::atomic<uint32_t> s_fc3_db_log{0};\n"
-                              "    const uint32_t n = s_fc3_db_log.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
-                              "    if (n <= 12u) {\n"
-                              + log_stmt +
-                              "    }\n"
-                              "  }\n"
-                              "  enc->setDepthBias(out_bias, out_slope, clamp);\n"
-                              "}\n"
-                              "}  // namespace\n"
-                          )
-                          new_db = _fc3_insert_after_top_includes(new_db, db_helper)
-                          with open(fp_db, "w", encoding="utf-8") as f:
-                              f.write(new_db)
-                          db_patched_sites += n_db
-                          opt_lines.append(f"[PATCH-DEPTH-BIAS] Patched {n_db} setDepthBias() call(s) in {rel_db}\n")
-          # Audit draw_util.cc depth bias math for transparency
-          du_p = "deps/XeniOS/src/xenia/gpu/draw_util.cc"
-          if os.path.isfile(du_p):
-              du_lns = open(du_p, encoding="utf-8", errors="replace").read().splitlines()
-              for li, ln in enumerate(du_lns):
-                  if "depth_bias" in ln.lower() or "poly_offset" in ln.lower():
-                      opt_lines.append(f"[DRAW-UTIL-BIAS] L{li+1}: {ln}\n")
+          mcp_path = "deps/XeniOS/src/xenia/gpu/metal/metal_command_processor.cc"
+          if os.path.isfile(mcp_path):
+              txt_db = open(mcp_path, encoding="utf-8", errors="replace").read()
+              if "setDepthBias" in txt_db and "Fc3MetalSetDepthBias" not in txt_db:
+                  for li, ln in enumerate(txt_db.splitlines(), 1):
+                      if "setDepthBias" in ln or "depth_bias" in ln:
+                          opt_lines.append(f"[DEPTH-BIAS-CTX] metal_command_processor.cc:L{li}: {ln.strip()}\n")
+                  new_db, n_db = _fc3_patch_set_depth_bias_calls(txt_db)
+                  if n_db > 0:
+                      db_helper = (
+                          "#include <atomic>\n"
+                          "#include <cmath>\n"
+                          "#include <cstdint>\n"
+                          "#include <cstdio>\n"
+                          "#include <cstdlib>\n"
+                          "namespace xe {\n"
+                          "[[maybe_unused]] static inline float Fc3DbEnvFloat(const char* key, float def_val) noexcept {\n"
+                          "  const char* e = std::getenv(key);\n"
+                          "  if (!e || !*e) return def_val;\n"
+                          "  char* endp = nullptr;\n"
+                          "  float v = std::strtof(e, &endp);\n"
+                          "  if (endp == e || !std::isfinite(v)) return def_val;\n"
+                          "  return v;\n"
+                          "}\n"
+                          "template <typename TEnc>\n"
+                          "[[maybe_unused]] static inline void Fc3MetalSetDepthBias(const TEnc& enc, float bias, float slope, float clamp) {\n"
+                          "  if (!enc) return;\n"
+                          "  static const float kBiasScale = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_SCALE\", 8.0f);\n"
+                          "  static const float kBiasAdd = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_ADD\", 16.0f);\n"
+                          "  static const float kSlopeScale = Fc3DbEnvFloat(\"FC3_SLOPE_BIAS_SCALE\", 2.5f);\n"
+                          "  static const float kSlopeAdd = Fc3DbEnvFloat(\"FC3_SLOPE_BIAS_ADD\", 0.5f);\n"
+                          "  static const float kBiasSign = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_SIGN\", 1.0f);\n"
+                          "  float out_bias = bias;\n"
+                          "  float out_slope = slope;\n"
+                          "  if (bias != 0.0f || slope != 0.0f) {\n"
+                          "    const float dir = (bias != 0.0f) ? (bias > 0.0f ? 1.0f : -1.0f) : (slope > 0.0f ? 1.0f : -1.0f);\n"
+                          "    out_bias = (bias * kBiasScale + dir * kBiasAdd) * kBiasSign;\n"
+                          "    out_slope = (slope * kSlopeScale + dir * kSlopeAdd) * kBiasSign;\n"
+                          "    static std::atomic<uint32_t> s_fc3_db_log{0};\n"
+                          "    const uint32_t n = s_fc3_db_log.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                          "    if (n <= 12u) {\n"
+                          "      if (const char* fp = std::getenv(\"FC3_FAULTS_LOG_PATH\"); fp && *fp) {\n"
+                          "        if (FILE* f = std::fopen(fp, \"a\")) {\n"
+                          "          std::fprintf(f, \"[FC3-DEPTH-BIAS #%u] in=(%.6f, %.6f, %.6f) -> out=(%.6f, %.6f, %.6f)\\n\",\n"
+                          "                       static_cast<unsigned>(n), static_cast<double>(bias), static_cast<double>(slope),\n"
+                          "                       static_cast<double>(clamp), static_cast<double>(out_bias),\n"
+                          "                       static_cast<double>(out_slope), static_cast<double>(clamp));\n"
+                          "          std::fclose(f);\n"
+                          "        }\n"
+                          "      }\n"
+                          "    }\n"
+                          "  }\n"
+                          "  enc->setDepthBias(out_bias, out_slope, clamp);\n"
+                          "}\n"
+                          "}  // namespace xe\n"
+                      )
+                      new_db, ins_line = _fc3_insert_before_first_ns(new_db, db_helper)
+                      h_pos = new_db.find("void Fc3MetalSetDepthBias(")
+                      c_pos = new_db.find("::xe::Fc3MetalSetDepthBias(")
+                      assert 0 < h_pos < c_pos, f"Fc3MetalSetDepthBias helper (pos={h_pos}) MUST precede call (pos={c_pos})!"
+                      with open(mcp_path, "w", encoding="utf-8") as f:
+                          f.write(new_db)
+                      db_patched_sites += n_db
+                      opt_lines.append(f"[PATCH-DEPTH-BIAS] Patched {n_db} setDepthBias() call(s) in metal_command_processor.cc (helper inserted at L{ins_line})\n")
           if db_patched_sites == 0:
-              opt_lines.append("[WARN-DEPTH-BIAS] Matched 0 ->setDepthBias() sites in src/xenia/gpu/metal!\n")
-              print("::warning title=DepthBias patch inactive::Matched 0 ->setDepthBias() sites in src/xenia/gpu/metal")
-
+              opt_lines.append("[WARN-DEPTH-BIAS] Matched 0 ->setDepthBias() sites in metal_command_processor.cc!\n")
+              print("::warning title=DepthBias patch inactive::Matched 0 ->setDepthBias() sites in metal_command_processor.cc")
 
           # SPIR-V FP16 (RelaxedPrecision) SSA-Graph Injector в metal_shader.cc (живой тумблер FC3_FP16_PS)
           ms_path = "deps/XeniOS/src/xenia/gpu/metal/metal_shader.cc"
@@ -5387,7 +5387,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v9-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v10-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}

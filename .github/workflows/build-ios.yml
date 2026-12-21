@@ -1,4 +1,4 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v10 Shadow-Acne DepthBias Fix + FC3_CFG_V22)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v10 DepthBias + FC3_CFG_V23 Anti-Black-Models & Fast Shaders)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -2779,17 +2779,17 @@ jobs:
                   NSString* existingCfg = [fm fileExistsAtPath:envPath]
                       ? [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil]
                       : nil;
-                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V22"]) {{
+                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V23"]) {{
                     if (existingCfg.length > 0) {{
                       NSString* bakPath = [docDir stringByAppendingPathComponent:@"fc3_env.bak.txt"];
                       [existingCfg writeToFile:bakPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }}
                     NSString* defCfg =
-                        @"# FC3_CFG_V22 — Far Cry 3 iOS A19 Shadow-Acne DepthBias Fix + Smooth 30FPS\\n"
+                        @"# FC3_CFG_V23 — Far Cry 3 iOS A19 Clean Graphics (No Black Models + DepthBias + Scribble 0xFF + OQ Fast)\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
-                         "FC3_SCRIBBLE_HEAP=0\\n"
+                         "FC3_SCRIBBLE_HEAP=1\\n"
                          "FC3_SCRIBBLE_VALUE=255\\n"
                          "FC3_APU_DRIVER=remoteio\\n"
                          "FC3_LOCK_60HZ=1\\n"
@@ -2808,8 +2808,13 @@ jobs:
                          "FC3_SLOPE_BIAS_SCALE=2.5\\n"
                          "FC3_SLOPE_BIAS_ADD=0.5\\n"
                          "FC3_DEPTH_BIAS_SIGN=1.0\\n"
-                         "--async_shader_compilation=true\\n"
-                         "--store_shaders=true\\n";
+                         "--async_shader_compilation=false\\n"
+                         "--store_shaders=true\\n"
+                         "--occlusion_query=fast\\n"
+                         "--readback_resolve=true\\n"
+                         "--gpu_allow_invalid_upload_range=true\\n"
+                         "--metal_pipeline_creation_threads=4\\n"
+                         "--metal_compile_thread_qos=default\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                   NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
@@ -2953,7 +2958,7 @@ jobs:
           w_main = w_main.replace("\nnamespace {", "\n" + global_objc_block + "\nnamespace {", 1)
           w_main = w_main.replace(
               "background_shaders::Enabled(wolverine::kBackgroundByDefault)",
-              "background_shaders::Enabled(true)"
+              "background_shaders::Enabled(false)"
           )
           assert "int main(int argc, char** argv) {\n  @autoreleasepool {" in w_main
           w_main = w_main.replace(

@@ -1,4 +1,4 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v8 XeniOS HEAD + FC3_CFG_V20 MAX ANTI-ARTIFACTS + Shader Store Fix)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v9 Shadow-Acne DepthBias Patch + FC3_CFG_V22 Smooth 30FPS)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -46,9 +46,9 @@ on:
           - ultra
           - safe
       xenios_rev:
-        description: "Версия XeniOS Metal (latest_auto — свежий upstream с автооткатом на 0761cac; 0761cac — мгновенный кэш v3)"
+        description: "Версия XeniOS Metal (0761cac — быстрый проверенный билд; latest_auto — пробовать upstream HEAD с откатом)"
         required: true
-        default: "latest_auto"
+        default: "0761cac"
         type: choice
         options:
           - latest_auto
@@ -2779,58 +2779,37 @@ jobs:
                   NSString* existingCfg = [fm fileExistsAtPath:envPath]
                       ? [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil]
                       : nil;
-                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V20"]) {{
+                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V22"]) {{
                     if (existingCfg.length > 0) {{
                       NSString* bakPath = [docDir stringByAppendingPathComponent:@"fc3_env.bak.txt"];
                       [existingCfg writeToFile:bakPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }}
                     NSString* defCfg =
-                        @"# FC3_CFG_V20 — Far Cry 3 iOS A19 MAX ANTI-ARTIFACTS (Full Metal/EDRAM/Depth/SPIR-V Accuracy)\\n"
-                         "# Разрешение рендера (меняется без пересборки):\\n"
+                        @"# FC3_CFG_V22 — Far Cry 3 iOS A19 Shadow-Acne DepthBias Fix + Smooth 30FPS\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
-                         "# Заливка кучи (по умолчанию OFF: 0xFF на float-буферах Dunia 2 даёт NaN-артефакты):\\n"
                          "FC3_SCRIBBLE_HEAP=0\\n"
                          "FC3_SCRIBBLE_VALUE=255\\n"
-                         "# Аудиодрайвер (remoteio или sdl3):\\n"
                          "FC3_APU_DRIVER=remoteio\\n"
-                         "# Частота экрана и хост-пейсер на VdSwap:\\n"
                          "FC3_LOCK_60HZ=1\\n"
                          "FC3_LATE_DRAWABLE=1\\n"
                          "FC3_UNLOCK_FPS=1\\n"
                          "FC3_TARGET_FPS={def_fps}\\n"
-                         "# FC3_FP16_PS=0: чистый FP32 во всех пиксельных шейдерах (0 артефактов квантования)\\n"
                          "FC3_FP16_PS={def_fp16}\\n"
                          "FC3_QOS_BOOST=0\\n"
                          "FC3_GPUWAIT_YIELD=1\\n"
                          "FC3_IGNORE_NULL_CALL=1\\n"
                          "FC3_FAULT_SHIELD=1\\n"
                          "FC3_CLEAR_SHADER_CACHE=0\\n"
-                         "# --- МАКСИМУМ точности XeniOS Metal (глубина, EDRAM, TBDR, SPIR-V, текстуры, примитивы) ---\\n"
-                         "--async_shader_compilation=false\\n"
-                         "--store_shaders=true\\n"
-                         "--clear_memory_page_state=true\\n"
-                         "--depth_float24_convert_in_pixel_shader=true\\n"
-                         "--depth_float24_round=true\\n"
-                         "--depth_bias_shader_offset=true\\n"
-                         "--metal_defer_resolve_clears=false\\n"
-                         "--metal_resolve_store_dontcare=false\\n"
-                         "--metal_transfer_in_draw_pass=false\\n"
-                         "--value_convert_7e3_8888_reuse=false\\n"
-                         "--no_discard_stencil_in_transfer_pipelines=true\\n"
-                         "--spirv_no_contraction_all=true\\n"
-                         "--spirv_fine_derivatives=true\\n"
-                         "--texture_load_skip_unchanged=false\\n"
-                         "--memexport_await_vertex_exports=true\\n"
-                         "--skip_no_effect_draws=false\\n"
-                         "--strip_merge=false\\n"
-                         "--use_fuzzy_alpha_epsilon=true\\n"
-                         "--xenos_sample_positions=true\\n"
-                         "--readback_resolve=true\\n"
-                         "--occlusion_query_full_counters=true\\n"
-                         "# Если нужны ещё более жёсткие опции текстур (ест больше RAM):\\n"
-                         "#--metal_force_bc_decompress=true\\n";
+                         "# --- Тюнинг Metal setDepthBias (убирает диагональную зебру на тенях Dunia 2) ---\\n"
+                         "FC3_DEPTH_BIAS_SCALE=8.0\\n"
+                         "FC3_DEPTH_BIAS_ADD=16.0\\n"
+                         "FC3_SLOPE_BIAS_SCALE=2.5\\n"
+                         "FC3_SLOPE_BIAS_ADD=0.5\\n"
+                         "FC3_DEPTH_BIAS_SIGN=1.0\\n"
+                         "--async_shader_compilation=true\\n"
+                         "--store_shaders=true\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                   NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
@@ -4681,7 +4660,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v8-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v9-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -4908,6 +4887,150 @@ jobs:
                       f.write(hdr + txt[:m.end()] + inject + txt[m.end():])
                   opt_lines.append(f"[PATCH-QOS] Added optional FC3_QOS_BOOST in {cand_rel}::WorkerThreadMain\n")
                   break
+          # FC3 SHADOW-ACNE ROOT FIX: intercept MTL::RenderCommandEncoder::setDepthBias(bias, slope, clamp)
+          # Compensates Xenos D24FS8 (20-bit mantissa) -> Metal Depth32Float (23-bit mantissa) 8x ULP gap
+          # ONLY on passes with non-zero guest depth bias / slope scale (shadow maps), with live env tuning!
+          def _fc3_insert_after_top_includes(src_text, snippet):
+              lines = src_text.splitlines(keepends=True)
+              pp_depth = 0
+              last_inc = -1
+              for idx_l, ln in enumerate(lines):
+                  st = ln.lstrip()
+                  if st.startswith("#"):
+                      if re.match(r'^#\s*(?:if|ifdef|ifndef)\b', st):
+                          pp_depth += 1
+                      elif re.match(r'^#\s*endif\b', st):
+                          pp_depth = max(0, pp_depth - 1)
+                      elif pp_depth == 0 and re.match(r'^#\s*include\b', st):
+                          last_inc = idx_l
+              ins_idx = (last_inc + 1) if last_inc != -1 else 0
+              lines.insert(ins_idx, "\n" + snippet + "\n")
+              return "".join(lines)
+
+          def _fc3_patch_set_depth_bias_calls(src_txt):
+              pat_db = re.compile(r'([A-Za-z_][A-Za-z0-9_]*(?:(?:\.|->)[A-Za-z_][A-Za-z0-9_]*(?:\(\))?|\(\))*)\s*->\s*setDepthBias\s*\(')
+              out_parts = []
+              pos = 0
+              cnt = 0
+              n = len(src_txt)
+              for m in pat_db.finditer(src_txt):
+                  if m.start() < pos:
+                      continue
+                  enc_expr = m.group(1)
+                  arg_start = m.end()
+                  i = arg_start
+                  depth = 1
+                  args = []
+                  cur_s = arg_start
+                  in_str = None
+                  while i < n and depth > 0:
+                      ch = src_txt[i]
+                      if in_str:
+                          if ch == '\\' and i + 1 < n:
+                              i += 2
+                              continue
+                          if ch == in_str:
+                              in_str = None
+                      else:
+                          if ch in ('"', "'"):
+                              in_str = ch
+                          elif ch == '(':
+                              depth += 1
+                          elif ch == ')':
+                              depth -= 1
+                              if depth == 0:
+                                  args.append(src_txt[cur_s:i].strip())
+                                  break
+                          elif ch == ',' and depth == 1:
+                              args.append(src_txt[cur_s:i].strip())
+                              cur_s = i + 1
+                      i += 1
+                  if depth == 0 and len(args) == 3:
+                      out_parts.append(src_txt[pos:m.start()])
+                      out_parts.append(
+                          f"Fc3MetalSetDepthBias(({enc_expr}), static_cast<float>({args[0]}), "
+                          f"static_cast<float>({args[1]}), static_cast<float>({args[2]}))"
+                      )
+                      pos = i + 1
+                      cnt += 1
+              out_parts.append(src_txt[pos:])
+              return "".join(out_parts), cnt
+
+          db_patched_sites = 0
+          metal_gpu_dir = "deps/XeniOS/src/xenia/gpu/metal"
+          if os.path.isdir(metal_gpu_dir):
+              for dp, _, fns in os.walk(metal_gpu_dir):
+                  for fn in sorted(fns):
+                      if not fn.endswith((".cc", ".cpp", ".mm")):
+                          continue
+                      fp_db = os.path.join(dp, fn)
+                      txt_db = open(fp_db, encoding="utf-8", errors="replace").read()
+                      if "setDepthBias" not in txt_db or "Fc3MetalSetDepthBias" in txt_db:
+                          continue
+                      rel_db = os.path.relpath(fp_db, "deps/XeniOS")
+                      for li, ln in enumerate(txt_db.splitlines(), 1):
+                          if "setDepthBias" in ln or "depth_bias" in ln:
+                              opt_lines.append(f"[DEPTH-BIAS-CTX] {rel_db}:L{li}: {ln.strip()}\n")
+                      new_db, n_db = _fc3_patch_set_depth_bias_calls(txt_db)
+                      if n_db > 0:
+                          log_stmt = (
+                              '      XELOGI("FC3-DEPTH-BIAS #{}: in=({:.6f}, {:.6f}, {:.6f}) -> out=({:.6f}, {:.6f}, {:.6f})",\n'
+                              '             n, bias, slope, clamp, out_bias, out_slope, clamp);\n'
+                          ) if "XELOGI" in txt_db else ""
+                          db_helper = (
+                              "#include <atomic>\n"
+                              "#include <cmath>\n"
+                              "#include <cstdint>\n"
+                              "#include <cstdlib>\n"
+                              "namespace {\n"
+                              "inline float Fc3DbEnvFloat(const char* key, float def_val) noexcept {\n"
+                              "  const char* e = std::getenv(key);\n"
+                              "  if (!e || !*e) return def_val;\n"
+                              "  char* endp = nullptr;\n"
+                              "  float v = std::strtof(e, &endp);\n"
+                              "  if (endp == e || !std::isfinite(v)) return def_val;\n"
+                              "  return v;\n"
+                              "}\n"
+                              "template <typename TEnc>\n"
+                              "inline void Fc3MetalSetDepthBias(const TEnc& enc, float bias, float slope, float clamp) {\n"
+                              "  if (!enc) return;\n"
+                              "  static const float kBiasScale = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_SCALE\", 8.0f);\n"
+                              "  static const float kBiasAdd = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_ADD\", 16.0f);\n"
+                              "  static const float kSlopeScale = Fc3DbEnvFloat(\"FC3_SLOPE_BIAS_SCALE\", 2.5f);\n"
+                              "  static const float kSlopeAdd = Fc3DbEnvFloat(\"FC3_SLOPE_BIAS_ADD\", 0.5f);\n"
+                              "  static const float kBiasSign = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_SIGN\", 1.0f);\n"
+                              "  float out_bias = bias;\n"
+                              "  float out_slope = slope;\n"
+                              "  if (bias != 0.0f || slope != 0.0f) {\n"
+                              "    const float dir = (bias != 0.0f) ? (bias > 0.0f ? 1.0f : -1.0f) : (slope > 0.0f ? 1.0f : -1.0f);\n"
+                              "    out_bias = (bias * kBiasScale + dir * kBiasAdd) * kBiasSign;\n"
+                              "    out_slope = (slope * kSlopeScale + dir * kSlopeAdd) * kBiasSign;\n"
+                              "    static std::atomic<uint32_t> s_fc3_db_log{0};\n"
+                              "    const uint32_t n = s_fc3_db_log.fetch_add(1, std::memory_order_relaxed) + 1u;\n"
+                              "    if (n <= 12u) {\n"
+                              + log_stmt +
+                              "    }\n"
+                              "  }\n"
+                              "  enc->setDepthBias(out_bias, out_slope, clamp);\n"
+                              "}\n"
+                              "}  // namespace\n"
+                          )
+                          new_db = _fc3_insert_after_top_includes(new_db, db_helper)
+                          with open(fp_db, "w", encoding="utf-8") as f:
+                              f.write(new_db)
+                          db_patched_sites += n_db
+                          opt_lines.append(f"[PATCH-DEPTH-BIAS] Patched {n_db} setDepthBias() call(s) in {rel_db}\n")
+          # Audit draw_util.cc depth bias math for transparency
+          du_p = "deps/XeniOS/src/xenia/gpu/draw_util.cc"
+          if os.path.isfile(du_p):
+              du_lns = open(du_p, encoding="utf-8", errors="replace").read().splitlines()
+              for li, ln in enumerate(du_lns):
+                  if "depth_bias" in ln.lower() or "poly_offset" in ln.lower():
+                      opt_lines.append(f"[DRAW-UTIL-BIAS] L{li+1}: {ln}\n")
+          if db_patched_sites == 0:
+              opt_lines.append("[WARN-DEPTH-BIAS] Matched 0 ->setDepthBias() sites in src/xenia/gpu/metal!\n")
+              print("::warning title=DepthBias patch inactive::Matched 0 ->setDepthBias() sites in src/xenia/gpu/metal")
+
 
           # SPIR-V FP16 (RelaxedPrecision) SSA-Graph Injector в metal_shader.cc (живой тумблер FC3_FP16_PS)
           ms_path = "deps/XeniOS/src/xenia/gpu/metal/metal_shader.cc"
@@ -5264,7 +5387,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v8-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v9-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}

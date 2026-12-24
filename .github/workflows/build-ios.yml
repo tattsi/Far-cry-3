@@ -1,4 +1,4 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v10 + FC3_CFG_V24 Zero-Shimmer 8xAF/10bpc/Slope1x + Zero-Throttle Smooth Async)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v11 + FC3_CFG_V25 Artifact-Fix: accurate ALU/RT, no heap scribble, FP16/CAS opt-in)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -37,14 +37,6 @@ on:
         options:
           - "30"
           - "60"
-      metal_profile:
-        description: "Профиль XeniOS Metal (safe — чистый XeniOS без урезанных CVAR/CAS; ultra — максимум FPS + FP16)"
-        required: true
-        default: "safe"
-        type: choice
-        options:
-          - ultra
-          - safe
       xenios_rev:
         description: "Версия XeniOS Metal (0761cac — быстрый проверенный билд; latest_auto — пробовать upstream HEAD с откатом)"
         required: true
@@ -53,6 +45,22 @@ on:
         options:
           - latest_auto
           - 0761cac
+      fp16_ps:
+        description: "FP16 в пиксельных шейдерах (0 — точная FP32 без полос/NaN-вспышек; 1 — +FPS, возможны артефакты). Меняется в fc3_env.txt без пересборки"
+        required: true
+        default: "0"
+        type: choice
+        options:
+          - "0"
+          - "1"
+      cas_sharpen:
+        description: "CAS-шарпинг презентера (off — без ореолов/мерцания на 720p; on — резче картинка)"
+        required: true
+        default: "off"
+        type: choice
+        options:
+          - "off"
+          - "on"
 
 jobs:
   build-fc3-ios-ipa:
@@ -442,7 +450,8 @@ jobs:
         env:
           RES_PRESET: ${{ github.event.inputs.res_preset }}
           TARGET_FPS: ${{ github.event.inputs.target_fps }}
-          METAL_PROFILE: ${{ github.event.inputs.metal_profile }}
+          FP16_PS: ${{ github.event.inputs.fp16_ps }}
+          CAS_SHARPEN: ${{ github.event.inputs.cas_sharpen }}
           BUILD_MODE: ${{ github.event.inputs.build_mode }}
           CODEGEN_CACHE_HIT: ${{ steps.cache-fc3-codegen.outputs.cache-hit }}
         run: |
@@ -461,8 +470,10 @@ jobs:
           def_fps = os.environ.get("TARGET_FPS", "30")
           if def_fps not in ("30", "60"):
               def_fps = "30"
-          metal_profile = os.environ.get("METAL_PROFILE", "ultra")
-          def_fp16 = "1" if metal_profile == "ultra" else "0"
+          metal_profile = "ultra"  # профиль safe удалён — всегда ultra
+          def_fp16 = "1" if os.environ.get("FP16_PS", "0") == "1" else "0"
+          # Подпись сборки: при её смене fc3_env.txt перегенерируется (старый уходит в fc3_env.bak.txt)
+          cfg_sig = f"V25-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
           if res_preset == "640x480":
               def_res_w, def_res_h, def_res_hidef = "640", "480", "0"
           elif res_preset == "1280x720":
@@ -2779,18 +2790,19 @@ jobs:
                   NSString* existingCfg = [fm fileExistsAtPath:envPath]
                       ? [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil]
                       : nil;
-                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_V24"]) {{
+                  if (!existingCfg || ![existingCfg containsString:@"# FC3_CFG_{cfg_sig}"]) {{
                     if (existingCfg.length > 0) {{
                       NSString* bakPath = [docDir stringByAppendingPathComponent:@"fc3_env.bak.txt"];
                       [existingCfg writeToFile:bakPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }}
                     NSString* defCfg =
-                        @"# FC3_CFG_V24 — Far Cry 3 iOS A19 Anti-Shimmer (8xAF + 10bpc + Slope 1.0) & Zero-Throttle Async\\n"
+                        @"# FC3_CFG_{cfg_sig}\\n"
+                         "# Far Cry 3 iOS A19 Artifact-Fix (без scribble, без принудительного AF, точный presenter)\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
-                         "FC3_SCRIBBLE_HEAP=1\\n"
-                         "FC3_SCRIBBLE_VALUE=255\\n"
+                         "FC3_SCRIBBLE_HEAP=0\\n"
+                         "FC3_SCRIBBLE_VALUE=0\\n"
                          "FC3_APU_DRIVER=remoteio\\n"
                          "FC3_LOCK_60HZ=1\\n"
                          "FC3_LATE_DRAWABLE=1\\n"
@@ -2813,8 +2825,8 @@ jobs:
                          "--metal_bake_fetch_state=false\\n"
                          "--metal_pipeline_creation_threads=2\\n"
                          "--metal_compile_thread_qos=utility\\n"
-                         "--metal_presenter_force_10bpc=true\\n"
-                         "--anisotropic_override=8\\n"
+                         "--metal_presenter_force_10bpc=false\\n"
+                         "--anisotropic_override=0\\n"
                          "--occlusion_query=fast\\n"
                          "--readback_resolve=true\\n"
                          "--gpu_allow_invalid_upload_range=true\\n";
@@ -2867,7 +2879,7 @@ jobs:
                   const char* scFp16 = getenv("FC3_FP16_PS") ?: "0";
                   const char* clearEnv = getenv("FC3_CLEAR_SHADER_CACHE");
                   const bool forceClear = (clearEnv && clearEnv[0] == '1');
-                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s", scFp16];
+                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;build={cfg_sig};drv=v11", scFp16];
                   NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
                   NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
                   if (forceClear || (scPrev && ![scPrev isEqualToString:scSig])) {{
@@ -2895,9 +2907,11 @@ jobs:
                 }}
 
                 NSUserDefaults* ud = NSUserDefaults.standardUserDefaults;
-                NSString* curAf = [ud stringForKey:@"ReXGlue.gpu.anisotropic_override"];
-                if (!curAf || [curAf isEqualToString:@"0"]) {{
-                  [ud setObject:@"8" forKey:@"ReXGlue.gpu.anisotropic_override"];
+                // V25: принудительный 8xAF ломал текстуры с point-фильтрацией/мип-трюками.
+                // Однократно сбрасываем значение, которое прошлые сборки сохранили в NSUserDefaults.
+                if (![ud boolForKey:@"FC3AfResetV25"]) {{
+                  [ud setObject:@"0" forKey:@"ReXGlue.gpu.anisotropic_override"];
+                  [ud setBool:YES forKey:@"FC3AfResetV25"];
                 }}
 
                 // Записываем ASLR-базу бинарника fc3 + инициализируем единый лог fc3_faults.log и FC3_FAULT_SHIELD
@@ -4669,7 +4683,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v10-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v11-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -4702,12 +4716,13 @@ jobs:
           fi
           sudo xcodebuild -downloadComponent MetalToolchain
 
-      - name: Build A19 XeniOS Metal driver for Far Cry 3 (FP16 PS + half3 CAS + Dunia Jetsam-safe TBDR)
+      - name: Build A19 XeniOS Metal driver for Far Cry 3 (accurate ALU/RT + opt-in FP16/CAS + Dunia Jetsam-safe TBDR)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' && steps.check-xenith-metal.outputs.ready != 'true' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          METAL_PROFILE: ${{ github.event.inputs.metal_profile }}
           XENIOS_REV: ${{ github.event.inputs.xenios_rev }}
+          FP16_PS: ${{ github.event.inputs.fp16_ps }}
+          CAS_SHARPEN: ${{ github.event.inputs.cas_sharpen }}
         run: |
           set -euo pipefail
 
@@ -4783,11 +4798,11 @@ jobs:
           python3 - << 'PYEOF'
           import os, re
 
-          metal_profile = os.environ.get("METAL_PROFILE", "ultra")
+          metal_profile = "ultra"  # профиль safe удалён — всегда ultra
           opt_lines = [f"\n================ FC3 A19 XeniOS METAL AUDIT (profile={metal_profile}) ================\n"]
           cvars_found = []
 
-          # safe = 100% стоковая точность XeniOS Metal (без урезания EDRAM/HDR/глубины/readback!) + Jetsam-лимиты iOS
+          # Базовые CVAR + Jetsam-лимиты iOS (дальше поверх накладывается ultra)
           cvar_overrides = {
               "metal_presenter_force_10bpc": "false",
               "metal_presenter_use_metalfx": "false",
@@ -4802,32 +4817,27 @@ jobs:
               "gpu_allow_invalid_fetch_constants": "true",
           }
 
-          if metal_profile == "ultra":
-              cvar_overrides.update({
-                  "edram_ranges_from_scissor": "true",
-                  "submit_on_primary_buffer_end": "false",
-                  "depth_clear_retarget_4x": "false",
-                  "snorm16_render_target_full_range": "false",
-                  "gamma_render_target_as_unorm16": "false",
-                  "readback_resolve": "false",
-                  "memexport_await_pixel_exports": "false",
-                  "metal_finite_multiply": "false",
-                  "metal_finite_multiply_general_fallback": "false",
-                  "alu_round_toward_zero": "false",
-                  "alu_rtz_draw_exact": "false",
-                  "spirv_disable_signed_zero_inf_nan_preserve": "true",
-                  "spirv_disable_rounding_mode_rte": "true",
-                  "precise_interpolation": "false",
-                  "texture_border_color_frac": "false",
-                  "anisotropic_override": "0",
-                  "render_target_path": '"performance"',
-                  "clear_memory_page_state": "false",
-                  "metal_gamma_fetch_blend": "false",
-                  "metal_rt16_fetch_blend": "false",
-                  "execute_unclipped_draw_vs_on_cpu": "false",
-                  "execute_unclipped_draw_vs_on_cpu_for_psi_render_backend": "false",
-                  "non_seamless_cube_map": "false",
-              })
+          # V25 Artifact-Fix: оставляем только перф-оверрайды, которые не трогают точность картинки.
+          # УБРАНЫ (были источниками артефактов, теперь стоковые дефолты XeniOS):
+          #   metal_finite_multiply*            -> 0*inf=NaN: чёрные квадраты/вспышки
+          #   spirv_disable_*_nan_preserve/rte  -> NaN/округление: мерцающие пиксели
+          #   alu_round_toward_zero/alu_rtz_*   -> дрожание вершин/z-fighting
+          #   precise_interpolation             -> шимер на текстурах/тенях
+          #   gamma_render_target_as_unorm16    -> полосы/потемнение в гамма-RT
+          #   snorm16_render_target_full_range  -> битые нормали/спекуляр
+          #   metal_gamma_fetch_blend/rt16_*    -> неверный бленд: ореолы, пересвет
+          #   readback_resolve/memexport_await  -> HDR-адаптация/эффекты мигают
+          #   clear_memory_page_state           -> протухшие текстуры
+          #   edram_ranges_from_scissor/depth_clear_retarget_4x -> мусор в RT/глубине
+          #   texture_border_color_frac         -> швы на краях текстур
+          cvar_overrides.update({
+              "submit_on_primary_buffer_end": "false",
+              "anisotropic_override": "0",
+              "render_target_path": '"performance"',
+              "execute_unclipped_draw_vs_on_cpu": "false",
+              "execute_unclipped_draw_vs_on_cpu_for_psi_render_backend": "false",
+              "non_seamless_cube_map": "false",
+          })
 
           cvar_pat = re.compile(
               r'\b(DEFINE_(?:bool|string|int32|uint32|double|float))\(\s*([A-Za-z0-9_]+)\s*,\s*([^,\n]+)\s*,'
@@ -5000,10 +5010,10 @@ jobs:
                           "template <typename TEnc>\n"
                           "[[maybe_unused]] static inline void Fc3MetalSetDepthBias(const TEnc& enc, float bias, float slope, float clamp) {\n"
                           "  if (!enc) return;\n"
-                          "  static const float kBiasScale = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_SCALE\", 8.0f);\n"
-                          "  static const float kBiasAdd = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_ADD\", 16.0f);\n"
-                          "  static const float kSlopeScale = Fc3DbEnvFloat(\"FC3_SLOPE_BIAS_SCALE\", 2.5f);\n"
-                          "  static const float kSlopeAdd = Fc3DbEnvFloat(\"FC3_SLOPE_BIAS_ADD\", 0.5f);\n"
+                          "  static const float kBiasScale = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_SCALE\", 4.0f);\n"
+                          "  static const float kBiasAdd = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_ADD\", 0.0f);\n"
+                          "  static const float kSlopeScale = Fc3DbEnvFloat(\"FC3_SLOPE_BIAS_SCALE\", 1.0f);\n"
+                          "  static const float kSlopeAdd = Fc3DbEnvFloat(\"FC3_SLOPE_BIAS_ADD\", 0.0f);\n"
                           "  static const float kBiasSign = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_SIGN\", 1.0f);\n"
                           "  float out_bias = bias;\n"
                           "  float out_slope = slope;\n"
@@ -5051,7 +5061,7 @@ jobs:
                   "                           spirv.size() / sizeof(uint32_t), options);"
               )
               if target_call in ms_txt and "InjectFc3PixelFp16Spirv" not in ms_txt:
-                  def_fp16_cpp = "true" if metal_profile == "ultra" else "false"
+                  def_fp16_cpp = "true" if os.environ.get("FP16_PS", "0") == "1" else "false"
                   fp16_helper = (
                       '\n#include <atomic>\n'
                       '#include <cstdlib>\n'
@@ -5197,9 +5207,9 @@ jobs:
                       f.write(ms_new)
                   opt_lines.append("[PATCH-FP16] Injected SPIR-V RelaxedPrecision SSA pass into metal_shader.cc\n")
 
-          # 1-Pass 5-Tap half3 CAS в guest_output_bilinear — только в ultra (в safe оставляем чистый стоковый презентер!)
+          # 1-Pass 5-Tap half3 CAS в guest_output_bilinear — только при cas_sharpen=on (давал ореолы/шимер)
           ui_shader_dir = "deps/XeniOS/src/xenia/ui/shaders"
-          if metal_profile == "ultra" and os.path.isdir(ui_shader_dir):
+          if os.environ.get("CAS_SHARPEN", "off") == "on" and os.path.isdir(ui_shader_dir):
               for fn in sorted(os.listdir(ui_shader_dir)):
                   if "guest_output_bilinear" in fn and fn.endswith((".hlsl", ".slang", ".xesli")):
                       sfp = os.path.join(ui_shader_dir, fn)
@@ -5234,7 +5244,7 @@ jobs:
                           opt_lines.append(f"[PATCH-CAS] Injected 1-pass 5-tap half3 CAS into {fn}\n")
 
           opt_lines.append(f"[SUMMARY] Total XeniOS GPU CVAR defaults patched: {patched_count[0]}\n")
-          min_expected = 8 if metal_profile == "ultra" else 2
+          min_expected = 2
           assert patched_count[0] >= min_expected, f"Expected >={min_expected} GPU CVAR patches for {metal_profile}, got {patched_count[0]}"
           opt_lines.append("=== KEY XeniOS CVAR DEFAULTS (readback/render_target/depth/gamma/metal) ===\n")
           for _cv in sorted(set(cvars_found)):
@@ -5396,7 +5406,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v10-a19-${{ env.A19_CPU }}-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v11-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -5449,7 +5459,7 @@ jobs:
           else
             JOBS=$NCPU
           fi
-          echo "Building standalone Far Cry 3 A19 ($A19_CPU, ${{ github.event.inputs.recomp_opt }}, ${{ github.event.inputs.metal_profile }}) with $JOBS parallel jobs + ccache..."
+          echo "Building standalone Far Cry 3 A19 ($A19_CPU, ${{ github.event.inputs.recomp_opt }}, ultra) with $JOBS parallel jobs + ccache..."
           set +e
           cmake --build "$FC3_DIR/local/build-ios" --parallel "$JOBS" \
             2>&1 | tee build_logs/fc3_build.log
@@ -5703,7 +5713,7 @@ jobs:
 
           (
             cd dist
-            zip -1 -r -y -q "FarCry3-iOS-A19-${{ github.event.inputs.metal_profile }}-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-unsigned.ipa" Payload
+            zip -1 -r -y -q "FarCry3-iOS-A19-v25-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 

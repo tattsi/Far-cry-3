@@ -1,4 +1,4 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v12 + FC3_CFG_V26 Artifact-Fix: EDRAM stripes, depth24 stripes, A2M checkerboard, sun-bleed)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v12 + FC3_CFG_V27: TU5 update_root + ROV + scribble 0xFF + sync shaders)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -473,7 +473,7 @@ jobs:
           metal_profile = "ultra"  # профиль safe удалён — всегда ultra
           def_fp16 = "1" if os.environ.get("FP16_PS", "0") == "1" else "0"
           # Подпись сборки: при её смене fc3_env.txt перегенерируется (старый уходит в fc3_env.bak.txt)
-          cfg_sig = f"V26-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
+          cfg_sig = f"V27-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
           if res_preset == "640x480":
               def_res_w, def_res_h, def_res_hidef = "640", "480", "0"
           elif res_preset == "1280x720":
@@ -2797,12 +2797,12 @@ jobs:
                     }}
                     NSString* defCfg =
                         @"# FC3_CFG_{cfg_sig}\\n"
-                         "# Far Cry 3 iOS A19 Artifact-Fix (без scribble, без принудительного AF, точный presenter)\\n"
+                         "# Far Cry 3 iOS A19 Artifact-Fix (ROV + scribble 0xFF + sync shaders + TU5 update_root)\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
-                         "FC3_SCRIBBLE_HEAP=0\\n"
-                         "FC3_SCRIBBLE_VALUE=0\\n"
+                         "FC3_SCRIBBLE_HEAP=1\\n"
+                         "FC3_SCRIBBLE_VALUE=255\\n"
                          "FC3_APU_DRIVER=remoteio\\n"
                          "FC3_LOCK_60HZ=1\\n"
                          "FC3_LATE_DRAWABLE=1\\n"
@@ -2822,7 +2822,7 @@ jobs:
                          "FC3_SLOPE_BIAS_SCALE=1.0\\n"
                          "FC3_SLOPE_BIAS_ADD=0.0\\n"
                          "FC3_DEPTH_BIAS_SIGN=1.0\\n"
-                         "--async_shader_compilation=true\\n"
+                         "--async_shader_compilation=false\\n"
                          "--store_shaders=true\\n"
                          "--metal_bake_fetch_state=false\\n"
                          "--metal_pipeline_creation_threads=2\\n"
@@ -2833,7 +2833,8 @@ jobs:
                          "--depth_float24_convert_in_pixel_shader=true\\n"
                          "--execute_unclipped_draw_vs_on_cpu=true\\n"
                          "--readback_resolve=true\\n"
-                         "--gpu_allow_invalid_upload_range=true\\n";
+                         "--gpu_allow_invalid_upload_range=true\\n"
+                         "--render_target_path=rov\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                   NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
@@ -2995,6 +2996,14 @@ jobs:
               '"--title.game_root=" + ResolveFc3GameRoot(root),'
           )
           w_main = w_main.replace(
+              "AppendGraphicsPreferences(settings);",
+              'AppendGraphicsPreferences(settings);\n'
+              '    if (std::filesystem::is_directory(root + "/update")) {\n'
+              '      settings.emplace_back("--title.update_root=" + root + "/update");\n'
+              '    }',
+              1
+          )
+          w_main = w_main.replace(
               '"--apu.driver=remoteio",',
               'std::string("--apu.driver=") + ((std::getenv("FC3_APU_DRIVER") && std::getenv("FC3_APU_DRIVER")[0]) ? std::getenv("FC3_APU_DRIVER") : "remoteio"),\n'
               '        std::string("--runtime.scribble_heap=") + ((std::getenv("FC3_SCRIBBLE_HEAP") && std::getenv("FC3_SCRIBBLE_HEAP")[0] == \'0\') ? "false" : "true"),'
@@ -3011,7 +3020,7 @@ jobs:
           )
           with open(w_main_path, "w", encoding="utf-8") as f:
               f.write(w_main)
-          audit.append("[PATCH] Patched main.mm for Far Cry 3 (60Hz CADisplayLink + LateDrawable + fc3_env.txt + game_root auto-detect + async shaders ON)")
+          audit.append("[PATCH] Patched main.mm for Far Cry 3 (60Hz CADisplayLink + LateDrawable + fc3_env.txt V27 + game_root & update_root auto-detect)")
 
           # 11. Пробрасываем FC3_METAL_FLAGS из fc3_env.txt в renderer_options.h
           ro_path = os.path.join(fc3_dir, "renderer_options.h")
@@ -5759,7 +5768,7 @@ jobs:
 
           (
             cd dist
-            zip -1 -r -y -q "FarCry3-iOS-A19-v26-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
+            zip -1 -r -y -q "FarCry3-iOS-A19-v27-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 

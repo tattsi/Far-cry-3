@@ -1,4 +1,4 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v12 + FC3_CFG_V26 Artifact-Fix: EDRAM stripes, depth24 stripes, A2M checkerboard, sun-bleed)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v13 + FC3_CFG_V27: ResolveReadWatch fix + latest_auto/0761cac + scribble 0xFF + TU5 update_root)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -38,9 +38,9 @@ on:
           - "30"
           - "60"
       xenios_rev:
-        description: "Версия XeniOS Metal (0761cac — быстрый проверенный билд; latest_auto — пробовать upstream HEAD с откатом)"
+        description: "Версия XeniOS Metal (latest_auto — свежий upstream HEAD с 900+ фиксов и авто-откатом на 0761cac; 0761cac — проверенный билд)"
         required: true
-        default: "0761cac"
+        default: "latest_auto"
         type: choice
         options:
           - latest_auto
@@ -737,7 +737,7 @@ jobs:
           metal_profile = "ultra"  # профиль safe удалён — всегда ultra
           def_fp16 = "1" if os.environ.get("FP16_PS", "0") == "1" else "0"
           # Подпись сборки: при её смене fc3_env.txt перегенерируется (старый уходит в fc3_env.bak.txt)
-          cfg_sig = f"V26-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
+          cfg_sig = f"V27-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
           if res_preset == "640x480":
               def_res_w, def_res_h, def_res_hidef = "640", "480", "0"
           elif res_preset == "1280x720":
@@ -3036,6 +3036,24 @@ jobs:
               return (base / "Far Cry 3.iso").string();
             }}
 
+            static std::string ResolveFc3UpdateRoot(const std::string& root) {{
+              namespace fs = std::filesystem;
+              const fs::path base(root);
+              const fs::path candidates[] = {{
+                  base / "update",
+                  base / "Update",
+                  base / "game_root" / "update",
+                  base / "Games" / "far-cry-3" / "update",
+              }};
+              for (const auto& c : candidates) {{
+                std::error_code ec;
+                if (fs::is_directory(c, ec)) {{
+                  return c.string();
+                }}
+              }}
+              return {{}};
+            }}
+
             static std::string g_fc3_cfg_log;
 
             static void Fc3DumpSwallowedSummaries() {{
@@ -3061,12 +3079,12 @@ jobs:
                     }}
                     NSString* defCfg =
                         @"# FC3_CFG_{cfg_sig}\\n"
-                         "# Far Cry 3 iOS A19 Artifact-Fix (без scribble, без принудительного AF, точный presenter)\\n"
+                         "# Far Cry 3 iOS A19 V27 (ResolveReadWatch fix + scribble 0xFF + TU5 update: + Xenos sample pos)\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
-                         "FC3_SCRIBBLE_HEAP=0\\n"
-                         "FC3_SCRIBBLE_VALUE=0\\n"
+                         "FC3_SCRIBBLE_HEAP=1\\n"
+                         "FC3_SCRIBBLE_VALUE=255\\n"
                          "FC3_APU_DRIVER=remoteio\\n"
                          "FC3_LOCK_60HZ=1\\n"
                          "FC3_LATE_DRAWABLE=1\\n"
@@ -3078,10 +3096,9 @@ jobs:
                          "FC3_IGNORE_NULL_CALL=1\\n"
                          "FC3_FAULT_SHIELD=1\\n"
                          "FC3_CLEAR_SHADER_CACHE=0\\n"
-                         "# 0 = ровный alpha-to-mask (без шахматки на листве/волосах), 1 = стоковый дизер Xenos\\n"
-                         "FC3_A2M_DITHER=0\\n"
-                         "# --- Точный Metal setDepthBias по реальным замерам (839->3356, 12583->50332; slope без перегиба 1.0x) ---\\n"
-                         "FC3_DEPTH_BIAS_SCALE=4.0\\n"
+                         "# 1 = стоковый Xenos alpha-to-mask, 0 = ровный без дизера\\n"
+                         "FC3_A2M_DITHER=1\\n"
+                         "FC3_DEPTH_BIAS_SCALE=1.0\\n"
                          "FC3_DEPTH_BIAS_ADD=0.0\\n"
                          "FC3_SLOPE_BIAS_SCALE=1.0\\n"
                          "FC3_SLOPE_BIAS_ADD=0.0\\n"
@@ -3094,9 +3111,10 @@ jobs:
                          "--metal_presenter_force_10bpc=false\\n"
                          "--anisotropic_override=-1\\n"
                          "--occlusion_query=strict\\n"
-                         "--depth_float24_convert_in_pixel_shader=true\\n"
+                         "--depth_float24_convert_in_pixel_shader=false\\n"
                          "--execute_unclipped_draw_vs_on_cpu=true\\n"
                          "--readback_resolve=true\\n"
+                         "--xenos_sample_positions=true\\n"
                          "--gpu_allow_invalid_upload_range=true\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
@@ -3147,7 +3165,7 @@ jobs:
                   const char* scFp16 = getenv("FC3_FP16_PS") ?: "0";
                   const char* clearEnv = getenv("FC3_CLEAR_SHADER_CACHE");
                   const bool forceClear = (clearEnv && clearEnv[0] == '1');
-                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;a2m=%s;flags=%s;build={cfg_sig};drv=v12", scFp16,
+                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;a2m=%s;flags=%s;build={cfg_sig};drv=v13", scFp16,
                                      (getenv("FC3_A2M_DITHER") ?: "0"), (getenv("FC3_METAL_FLAGS") ?: "")];
                   NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
                   NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
@@ -3257,6 +3275,14 @@ jobs:
           w_main = w_main.replace(
               '"--title.game_root=" + root + "/X-Men Origins - Wolverine.iso",',
               '"--title.game_root=" + ResolveFc3GameRoot(root),'
+          )
+          w_main = w_main.replace(
+              "AppendGraphicsPreferences(settings);",
+              'AppendGraphicsPreferences(settings);\n'
+              '    if (const std::string updRoot = ResolveFc3UpdateRoot(root); !updRoot.empty()) {\n'
+              '      settings.emplace_back("--title.update_root=" + updRoot);\n'
+              '    }',
+              1
           )
           w_main = w_main.replace(
               '"--apu.driver=remoteio",',
@@ -4953,7 +4979,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v12-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v13-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -5049,7 +5075,7 @@ jobs:
               echo "[XENIOS] Patch $bn already upstreamed in $CUR_SHORT -> skipping cleanly" | tee -a build_logs/opt_audit.log
               FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
             else
-              if [ "$bn" = "anisotropic-cap.patch" ] || [ "$bn" = "edram-ranges-from-scissor.patch" ] || [ "$bn" = "xenos-sample-positions.patch" ] || [ "$bn" = "presenter-lost-signal.patch" ]; then
+              if [ "$bn" = "anisotropic-cap.patch" ] || [ "$bn" = "edram-ranges-from-scissor.patch" ] || [ "$bn" = "xenos-sample-positions.patch" ] || [ "$bn" = "presenter-lost-signal.patch" ] || [ "$bn" = "descriptor-pool.patch" ] || [ "$bn" = "archive-saved-in-parts.patch" ]; then
                 echo "[XENIOS-PATCH-SKIP] Optional $bn skipped on $CUR_SHORT (upstreamed / non-fatal; HEAD build still guarded by 0761cac fallback)" | tee -a build_logs/opt_audit.log
                 FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
               else
@@ -5114,7 +5140,7 @@ jobs:
               "execute_unclipped_draw_vs_on_cpu_for_psi_render_backend": "true",
               "mrt_edram_used_range_clamp_to_min": "true",
               "depth_clear_retarget_4x": "true",
-              "depth_float24_convert_in_pixel_shader": "true",
+              "depth_float24_convert_in_pixel_shader": "false",
               "gamma_render_target_as_unorm16": "true",
               "snorm16_render_target_full_range": "true",
               "metal_gamma_fetch_blend": "true",
@@ -5360,6 +5386,45 @@ jobs:
               elif "FC3_A2M_DITHER" not in a2m_txt:
                   opt_lines.append("[WARN-A2M] alpha_to_mask site not found — checkerboard toggle inactive on this XeniOS rev\n")
                   print("::warning title=A2M patch inactive::alpha_to_mask site not found in metal_command_processor.cc")
+
+          # FC3 RESOLVE-READ-WATCH ROOT FIX (proven by metal_8x8_audit.txt):
+          # Xenith shim/xenia/memory.h::RegisterPhysicalMemoryReadCallback() returns nullptr because ReXGlue has no
+          # host read-watch, yet MetalCommandProcessor::ResolveReadWatchActive() never checked resolve_read_callback_
+          # and returned true! Result: every GPU Resolve & MemExport skipped resolve_unwatched_last_submission_,
+          # GetHeldGpuWritesSubmission() returned 0, and CPU read stale/half-finished GPU resolves without waiting!
+          mcp_rw = "deps/XeniOS/src/xenia/gpu/metal/metal_command_processor.cc"
+          if os.path.isfile(mcp_rw):
+              rw_txt = open(mcp_rw, encoding="utf-8", errors="replace").read()
+              if "FC3-READWATCH-FIX" not in rw_txt:
+                  pat_reg_cb = re.compile(
+                      r'(resolve_read_callback_\s*=\s*memory_->RegisterPhysicalMemoryReadCallback\s*\([^;]+;\s*\n)'
+                  )
+                  rw_txt, n_reg = pat_reg_cb.subn(
+                      r'\1  if (!resolve_read_callback_) {\n'
+                      r'    resolve_read_watch_disabled_.store(true, std::memory_order_relaxed);\n'
+                      r'    XELOGI("FC3-READWATCH-FIX: no host read watch -> disabled resolve read watch (holding GPU writes for CPU sync)");\n'
+                      r'  }\n',
+                      rw_txt,
+                      count=1
+                  )
+                  pat_active = re.compile(
+                      r'(bool\s+MetalCommandProcessor::ResolveReadWatchActive\s*\(\s*\)\s*const\s*\{\s*\n[ \t]*return\s+)(resolve_page_owners_\s*&&)'
+                  )
+                  rw_txt, n_act = pat_active.subn(
+                      r'\1resolve_read_callback_ && \2',
+                      rw_txt,
+                      count=1
+                  )
+                  if (n_reg + n_act) > 0:
+                      with open(mcp_rw, "w", encoding="utf-8") as f:
+                          f.write(rw_txt)
+                      opt_lines.append(
+                          f"[PATCH-READWATCH] Fixed ResolveReadWatch null-callback bug in metal_command_processor.cc "
+                          f"(SetupContext={n_reg}, ResolveReadWatchActive={n_act})\n"
+                      )
+                  else:
+                      opt_lines.append("[WARN-READWATCH] ResolveReadWatch sites not found in metal_command_processor.cc!\n")
+                      print("::warning title=ReadWatch patch inactive::ResolveReadWatch sites not found in metal_command_processor.cc")
 
           # SPIR-V FP16 (RelaxedPrecision) SSA-Graph Injector в metal_shader.cc (живой тумблер FC3_FP16_PS)
           ms_path = "deps/XeniOS/src/xenia/gpu/metal/metal_shader.cc"
@@ -5716,7 +5781,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v12-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v13-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -6023,7 +6088,7 @@ jobs:
 
           (
             cd dist
-            zip -1 -r -y -q "FarCry3-iOS-A19-v26-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
+            zip -1 -r -y -q "FarCry3-iOS-A19-v27-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 

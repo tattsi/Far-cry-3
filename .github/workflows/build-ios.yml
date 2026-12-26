@@ -1,4 +1,4 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v15 + FC3_CFG_V29: fixed XeniOS HEAD a743863 + render_enc_.setDepthBias + CoreText + zero-wipe cache + live FC3_READWATCH_FIX)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v16 + FC3_CFG_V30: XeniOS HEAD a743863 full link with trace_writer.cc + KernelState::title_id + encode_thread + zero-wipe cache)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -739,7 +739,7 @@ jobs:
           metal_profile = "ultra"  # профиль safe удалён — всегда ultra
           def_fp16 = "1" if os.environ.get("FP16_PS", "0") == "1" else "0"
           # Подпись сборки: при её смене fc3_env.txt перегенерируется (старый уходит в fc3_env.bak.txt)
-          cfg_sig = f"V29-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
+          cfg_sig = f"V30-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
           if res_preset == "640x480":
               def_res_w, def_res_h, def_res_hidef = "640", "480", "0"
           elif res_preset == "1280x720":
@@ -2910,6 +2910,10 @@ jobs:
                   'errors = [l for l in err.splitlines() if "error:" in l or "note:" in l][:20]\n            print("FAIL", os.path.basename(source)); print("\\n".join("   " + e for e in errors))'
               )
               rc_new = rc_new.replace(
+                  'SKIP = ("trace_", "shader_compiler_main", "spirv_to_dxil", "metal_trace_dump")',
+                  'SKIP = ("trace_dump", "trace_player", "trace_reader", "trace_viewer", "shader_compiler_main", "spirv_to_dxil", "metal_trace_dump") if os.environ.get("FC3_INCLUDE_TRACE_WRITER") == "1" else ("trace_", "shader_compiler_main", "spirv_to_dxil", "metal_trace_dump")'
+              )
+              rc_new = rc_new.replace(
                   'print(f"{len(jobs)} sources, {failed} failed")',
                   'print(f"{len(jobs)} sources, {failed} failed")\nif failed:\n    sys.exit(1)'
               )
@@ -3115,7 +3119,7 @@ jobs:
                     }}
                     NSString* defCfg =
                         @"# FC3_CFG_{cfg_sig}\\n"
-                         "# Far Cry 3 iOS A19 V29 (XeniOS HEAD + encode_thread + zero-wipe cache + live FC3_READWATCH_FIX + TU5 update:)\\n"
+                         "# Far Cry 3 iOS A19 V30 (XeniOS HEAD + encode_thread + zero-wipe cache + live FC3_READWATCH_FIX + TU5 update:)\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
@@ -3153,7 +3157,6 @@ jobs:
                          "--depth_float24_convert_in_pixel_shader=false\\n"
                          "--execute_unclipped_draw_vs_on_cpu=true\\n"
                          "--readback_resolve=true\\n"
-                         "--xenos_sample_positions=true\\n"
                          "--gpu_allow_invalid_upload_range=true\\n"
                          "# Раскомментируй на 10 сек, чтобы увидеть точную разбивку простоев GPU в логе:\\n"
                          "# --metal_log_frame_gpu_waits=true\\n";
@@ -3210,7 +3213,7 @@ jobs:
                   const int d24Ps = strstr(mFlagsEnv, "--depth_float24_convert_in_pixel_shader=true") ? 1 : 0;
                   // V28: НЕ сносим .metallib при смене рантайм-флагов (occlusion_query, submit_on_primary_buffer_end, readwatch, a2m, sample_pos)!
                   // Чистим только при смене реального байткода шейдеров (FP16, depth24-in-PS, смена драйвера) или FC3_CLEAR_SHADER_CACHE=1.
-                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;d24ps=%d;drv=v15", scFp16, d24Ps];
+                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;d24ps=%d;drv=v16", scFp16, d24Ps];
                   NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
                   NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
                   if (forceClear || (scPrev && ![scPrev isEqualToString:scSig])) {{
@@ -5023,7 +5026,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v15-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v16-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -5822,29 +5825,31 @@ jobs:
               print(msg)
               logs.append(msg + "\n")
 
-          # Extract exact compile command for metal_command_processor.cc from Ninja
-          cmds_txt = subprocess.run(
-              ["ninja", "-C", build_dir, "-t", "commands", "xenia-gpu-metal"],
-              capture_output=True, text=True
-          ).stdout
-          mcp_cmd = None
-          for ln in cmds_txt.splitlines():
-              if " -c " in ln and "metal_command_processor.cc" in ln:
-                  args = shlex.split(ln.split(" && ")[0])
-                  if args[-1].endswith("/metal_command_processor.cc"):
-                      cleaned, skip = [], 0
-                      for a in args[1:-1]:
-                          if skip:
-                              skip -= 1
-                              continue
-                          if a in ("-MT", "-MF", "-o"):
-                              skip = 1
-                              continue
-                          if a in ("-MD", "-c", "-g") or a.startswith("-flto"):
-                              continue
-                          cleaned.append(a)
-                      mcp_cmd = [args[0], "-I" + shim_dir, *cleaned, "-fsyntax-only", args[-1]]
-                      break
+          # Extract exact compile commands for metal_command_processor.cc & trace_writer.cc from Ninja
+          preflight_cmds = []
+          for tgt, fname in (("xenia-gpu-metal", "metal_command_processor.cc"), ("xenia-gpu", "trace_writer.cc")):
+              cmds_txt = subprocess.run(
+                  ["ninja", "-C", build_dir, "-t", "commands", tgt],
+                  capture_output=True, text=True
+              ).stdout
+              for ln in cmds_txt.splitlines():
+                  if " -c " in ln and fname in ln:
+                      args = shlex.split(ln.split(" && ")[0])
+                      if args[-1].endswith("/" + fname):
+                          cleaned, skip = [], 0
+                          for a in args[1:-1]:
+                              if skip:
+                                  skip -= 1
+                                  continue
+                              if a in ("-MT", "-MF", "-o"):
+                                  skip = 1
+                                  continue
+                              if a in ("-MD", "-c", "-g") or a.startswith("-flto"):
+                                  continue
+                              cleaned.append(a)
+                          preflight_cmds.append((fname, [args[0], "-I" + shim_dir, *cleaned, "-fsyntax-only", args[-1]]))
+                          break
+          mcp_cmd = preflight_cmds[0][1] if preflight_cmds else None
 
           if not mcp_cmd:
               log("[HEAD-SHIM] Could not find metal_command_processor.cc compile command in ninja")
@@ -6012,10 +6017,17 @@ jobs:
                   return False
 
               for attempt in range(1, 7):
-                  r = subprocess.run(mcp_cmd, cwd=build_dir, capture_output=True, text=True)
-                  if r.returncode == 0:
-                      log(f"[HEAD-SHIM] Preflight pass #{attempt}: metal_command_processor.cc syntax OK!")
+                  all_stderr = []
+                  failed_files = []
+                  for pf_name, pf_cmd in preflight_cmds:
+                      r_pf = subprocess.run(pf_cmd, cwd=build_dir, capture_output=True, text=True)
+                      if r_pf.returncode != 0:
+                          failed_files.append(pf_name)
+                          all_stderr.append(r_pf.stderr)
+                  if not failed_files:
+                      log(f"[HEAD-SHIM] Preflight pass #{attempt}: {[n for n, _ in preflight_cmds]} syntax OK!")
                       break
+                  r = type("R", (), {"stderr": "\n".join(all_stderr)})()
                   err_lines = [l for l in r.stderr.splitlines() if "error:" in l or "note:" in l]
                   log(f"=== [HEAD-SHIM-PREFLIGHT attempt #{attempt} ({len(err_lines)} diag lines)] ===")
                   for el in err_lines[:30]:
@@ -6100,7 +6112,8 @@ jobs:
           fi
 
           BSH_RC=0
-          XENITH_JOBS="$(sysctl -n hw.ncpu)" FC3_APPLIED_PATCHES="$FC3_APPLIED_PATCHES" FC3_SKIPPED_PATCHES="$FC3_SKIPPED_PATCHES" \
+          FC3_INC_TW=0; [ "$TARGET_REF" = "HEAD" ] && FC3_INC_TW=1
+          FC3_INCLUDE_TRACE_WRITER="$FC3_INC_TW" XENITH_JOBS="$(sysctl -n hw.ncpu)" FC3_APPLIED_PATCHES="$FC3_APPLIED_PATCHES" FC3_SKIPPED_PATCHES="$FC3_SKIPPED_PATCHES" \
           XENIOS_SOURCE="$PWD/deps/XeniOS" \
           XENIOS_BUILD="$PWD/deps/XeniOS/build-ios" \
           REXGLUE_SDK="$REXGLUE_SDK_ROOT" \
@@ -6156,7 +6169,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v15-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v16-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -6463,7 +6476,7 @@ jobs:
 
           (
             cd dist
-            zip -1 -r -y -q "FarCry3-iOS-A19-v29-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
+            zip -1 -r -y -q "FarCry3-iOS-A19-v30-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 

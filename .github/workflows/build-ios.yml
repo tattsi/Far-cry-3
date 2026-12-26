@@ -1,4 +1,4 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v14 + FC3_CFG_V28: zero-wipe shader cache + live FC3_READWATCH_FIX toggle + fast 0761cac)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v15 + FC3_CFG_V29: fixed XeniOS HEAD a743863 + render_enc_.setDepthBias + CoreText + zero-wipe cache + live FC3_READWATCH_FIX)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -38,9 +38,9 @@ on:
           - "30"
           - "60"
       xenios_rev:
-        description: "Версия XeniOS Metal (0761cac — быстрый проверенный билд без холостой попытки HEAD; latest_auto — пробовать HEAD с откатом)"
+        description: "Версия XeniOS Metal (latest_auto — свежий XeniOS HEAD с encode_thread/stand_in/900+ фиксов и авто-откатом на 0761cac; 0761cac — старый билд)"
         required: true
-        default: "0761cac"
+        default: "latest_auto"
         type: choice
         options:
           - latest_auto
@@ -739,7 +739,7 @@ jobs:
           metal_profile = "ultra"  # профиль safe удалён — всегда ultra
           def_fp16 = "1" if os.environ.get("FP16_PS", "0") == "1" else "0"
           # Подпись сборки: при её смене fc3_env.txt перегенерируется (старый уходит в fc3_env.bak.txt)
-          cfg_sig = f"V28-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
+          cfg_sig = f"V29-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
           if res_preset == "640x480":
               def_res_w, def_res_h, def_res_hidef = "640", "480", "0"
           elif res_preset == "1280x720":
@@ -2847,7 +2847,7 @@ jobs:
               f.write(gh_txt)
           audit.append("[PATCH] Patched guest_hooks.mm (LiveContainer dladdr for RexMetalSetPaused)")
 
-          # 8. Патчим xenith/metal-driver/build-ios.sh под AppleClang
+          # 8. Патчим xenith/metal-driver/build-ios.sh под AppleClang + XeniOS HEAD (-framework CoreText + дедуп metal_presenter_surface_ios)
           md_sh_path = os.path.join(x_dir, "metal-driver/build-ios.sh")
           md_sh = open(md_sh_path, encoding="utf-8").read()
           md_sh_new = md_sh.replace("sed 's/-std=gnu++20//'", "sed -E 's/-std=[^ ]+//g'")
@@ -2857,10 +2857,31 @@ jobs:
               "-install_name @rpath/librexgpu-xenos-metal.dylib",
               "-install_name @rpath/librexgpu-xenos-metal.dylib -Wl,-rpath,@loader_path -Wl,-headerpad_max_install_names"
           )
+          if "-framework CoreText" not in md_sh_new:
+              md_sh_new = md_sh_new.replace(
+                  "-framework CoreGraphics",
+                  "-framework CoreGraphics -framework CoreText"
+              )
+          old_surf_loop = (
+              "for f in surface_ios metal_presenter_surface_ios; do\n"
+              "  eval /usr/bin/c++ -x objective-c++ -fblocks -I$D/shim $FLAGS -c $XS/src/xenia/ui/ios/game/$f.mm -o $OBJ/$f.o\n"
+              "done"
+          )
+          new_surf_loop = (
+              "for f in surface_ios metal_presenter_surface_ios; do\n"
+              "  if [ \"$f\" = \"metal_presenter_surface_ios\" ] && ar t \"$LIB/libxenia-ui-metal.a\" 2>/dev/null | grep -q metal_presenter_surface_ios; then\n"
+              "    rm -f \"$OBJ/$f.o\"\n"
+              "    continue\n"
+              "  fi\n"
+              "  eval /usr/bin/c++ -x objective-c++ -fblocks -I$D/shim $FLAGS -c $XS/src/xenia/ui/ios/game/$f.mm -o $OBJ/$f.o\n"
+              "done"
+          )
+          if old_surf_loop in md_sh_new:
+              md_sh_new = md_sh_new.replace(old_surf_loop, new_surf_loop, 1)
           assert md_sh_new != md_sh
           with open(md_sh_path, "w", encoding="utf-8") as f:
               f.write(md_sh_new)
-          audit.append("[PATCH] Patched xenith/metal-driver/build-ios.sh")
+          audit.append("[PATCH] Patched xenith/metal-driver/build-ios.sh (+CoreText, dedup metal_presenter_surface_ios)")
 
           # Патчим xenith/metal-driver/recompile.py (до расчёта хэша кэша!), чтобы он НЕ накатывал повторно патчи,
           # которые уже применены к deps/XeniOS через git apply (устраняет 1 out of 3 hunks failed + Reversed patch -R!)
@@ -2872,7 +2893,11 @@ jobs:
                   flags=re.M
               )
               rc_new, n_rc = pat_rc.subn(
-                  r'\1if os.path.basename(patch) in os.environ.get("FC3_APPLIED_PATCHES", "").split(":"):\n'
+                  r'\1_pbn = os.path.basename(patch)\n'
+                  r'\1if _pbn in os.environ.get("FC3_SKIPPED_PATCHES", "").split(":"):\n'
+                  r'\1    print("skipped upstreamed patch", name)\n'
+                  r'\1    continue\n'
+                  r'\1elif _pbn in os.environ.get("FC3_APPLIED_PATCHES", "").split(":"):\n'
                   r'\1    __import__("shutil").copy2(os.path.join(home, name), copy)\n'
                   r'\1else:\n'
                   r'\1    subprocess.run(["patch", "-s", "-o", copy, os.path.join(home, name), patch], check=True)',
@@ -3082,7 +3107,7 @@ jobs:
                     }}
                     NSString* defCfg =
                         @"# FC3_CFG_{cfg_sig}\\n"
-                         "# Far Cry 3 iOS A19 V28 (zero-wipe cache + live FC3_READWATCH_FIX + scribble 0xFF + TU5 update:)\\n"
+                         "# Far Cry 3 iOS A19 V29 (XeniOS HEAD + encode_thread + zero-wipe cache + live FC3_READWATCH_FIX + TU5 update:)\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
@@ -3177,7 +3202,7 @@ jobs:
                   const int d24Ps = strstr(mFlagsEnv, "--depth_float24_convert_in_pixel_shader=true") ? 1 : 0;
                   // V28: НЕ сносим .metallib при смене рантайм-флагов (occlusion_query, submit_on_primary_buffer_end, readwatch, a2m, sample_pos)!
                   // Чистим только при смене реального байткода шейдеров (FP16, depth24-in-PS, смена драйвера) или FC3_CLEAR_SHADER_CACHE=1.
-                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;d24ps=%d;drv=v14", scFp16, d24Ps];
+                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;d24ps=%d;drv=v15", scFp16, d24Ps];
                   NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
                   NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
                   if (forceClear || (scPrev && ![scPrev isEqualToString:scSig])) {{
@@ -4990,7 +5015,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v14-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v15-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -5071,36 +5096,39 @@ jobs:
 
           ROOT_PWD="$PWD"
           FC3_APPLIED_PATCHES=""
+          FC3_SKIPPED_PATCHES=""
           for patch in workspace/xenith/metal-driver/patches/*.patch; do
             bn=$(basename "$patch")
             echo "Applying Metal patch $bn on $CUR_SHORT..."
             if git -C deps/XeniOS apply "$ROOT_PWD/$patch" 2>/dev/null; then
-              FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
-            elif git -C deps/XeniOS apply --ignore-whitespace --3way "$ROOT_PWD/$patch" 2>/dev/null; then
-              echo "[XENIOS] Patch $bn applied via --3way" | tee -a build_logs/opt_audit.log
-              FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
-            elif (cd deps/XeniOS && patch -p1 --fuzz=3 --batch --forward -i "$ROOT_PWD/$patch" >/dev/null 2>&1); then
-              echo "[XENIOS] Patch $bn applied via patch --fuzz=3" | tee -a build_logs/opt_audit.log
+              echo "[XENIOS] Patch $bn applied cleanly" | tee -a build_logs/opt_audit.log
               FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
             elif git -C deps/XeniOS apply --reverse --check "$ROOT_PWD/$patch" 2>/dev/null; then
               echo "[XENIOS] Patch $bn already upstreamed in $CUR_SHORT -> skipping cleanly" | tee -a build_logs/opt_audit.log
+              FC3_SKIPPED_PATCHES="${FC3_SKIPPED_PATCHES:+$FC3_SKIPPED_PATCHES:}$bn"
+            elif [ "$TARGET_REF" != "HEAD" ] && git -C deps/XeniOS apply --ignore-whitespace --3way "$ROOT_PWD/$patch" 2>/dev/null; then
+              echo "[XENIOS] Patch $bn applied via --3way" | tee -a build_logs/opt_audit.log
+              FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
+            elif [ "$TARGET_REF" != "HEAD" ] && (cd deps/XeniOS && patch -p1 --fuzz=3 --batch --forward -i "$ROOT_PWD/$patch" >/dev/null 2>&1); then
+              echo "[XENIOS] Patch $bn applied via patch --fuzz=3" | tee -a build_logs/opt_audit.log
               FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
             else
               if [ "$bn" = "anisotropic-cap.patch" ] || [ "$bn" = "edram-ranges-from-scissor.patch" ] || [ "$bn" = "xenos-sample-positions.patch" ] || [ "$bn" = "presenter-lost-signal.patch" ] || [ "$bn" = "descriptor-pool.patch" ] || [ "$bn" = "archive-saved-in-parts.patch" ]; then
-                echo "[XENIOS-PATCH-SKIP] Optional $bn skipped on $CUR_SHORT (upstreamed / non-fatal; HEAD build still guarded by 0761cac fallback)" | tee -a build_logs/opt_audit.log
-                FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
+                echo "[XENIOS-PATCH-SKIP] Upstreamed/optional $bn skipped cleanly on $CUR_SHORT (no --fuzz force)" | tee -a build_logs/opt_audit.log
+                FC3_SKIPPED_PATCHES="${FC3_SKIPPED_PATCHES:+$FC3_SKIPPED_PATCHES:}$bn"
               else
                 echo "[XENIOS-PATCH-FAIL] Patch $bn failed on $CUR_SHORT!" | tee -a build_logs/opt_audit.log
                 if [ "$TARGET_REF" = "HEAD" ]; then
                   exit 42
                 fi
                 echo "::warning::Patch $bn skipped on fallback $CUR_SHORT"
-                FC3_APPLIED_PATCHES="${FC3_APPLIED_PATCHES:+$FC3_APPLIED_PATCHES:}$bn"
+                FC3_SKIPPED_PATCHES="${FC3_SKIPPED_PATCHES:+$FC3_SKIPPED_PATCHES:}$bn"
               fi
             fi
           done
           echo "Pre-applied Metal patches: $FC3_APPLIED_PATCHES"
-          export FC3_APPLIED_PATCHES
+          echo "Skipped upstreamed Metal patches: $FC3_SKIPPED_PATCHES"
+          export FC3_APPLIED_PATCHES FC3_SKIPPED_PATCHES
 
           python3 - << 'PYEOF'
           import os, re
@@ -5114,8 +5142,8 @@ jobs:
               "metal_presenter_force_10bpc": "false",
               "metal_presenter_use_metalfx": "false",
               "guest_display_refresh_cap": "false",
-              "metal_pipeline_creation_threads": "2",
-              "metal_compile_thread_qos": '"utility"',
+              "metal_pipeline_creation_threads": "4",
+              "metal_compile_thread_qos": '"default"',
               # Open-world Jetsam safety for LiveContainer on iOS: 384/768 MB (not 512/1024)
               "texture_cache_memory_limit_soft": "384",
               "texture_cache_memory_limit_hard": "768",
@@ -5258,7 +5286,7 @@ jobs:
               return "".join(lines), first_ns + 1
 
           def _fc3_patch_set_depth_bias_calls(src_txt):
-              pat_db = re.compile(r'([A-Za-z_][A-Za-z0-9_]*(?:(?:\.|->)[A-Za-z_][A-Za-z0-9_]*(?:\(\))?|\(\))*)\s*->\s*setDepthBias\s*\(')
+              pat_db = re.compile(r'([A-Za-z_][A-Za-z0-9_]*(?:(?:\.|->)[A-Za-z_][A-Za-z0-9_]*(?:\(\))?|\(\))*)\s*(?:->|\.)\s*setDepthBias\s*\(')
               out_parts = []
               pos = 0
               cnt = 0
@@ -5322,6 +5350,7 @@ jobs:
                           "#include <cstdint>\n"
                           "#include <cstdio>\n"
                           "#include <cstdlib>\n"
+                          "#include <type_traits>\n"
                           "namespace xe {\n"
                           "[[maybe_unused]] static inline float Fc3DbEnvFloat(const char* key, float def_val) noexcept {\n"
                           "  const char* e = std::getenv(key);\n"
@@ -5332,8 +5361,8 @@ jobs:
                           "  return v;\n"
                           "}\n"
                           "template <typename TEnc>\n"
-                          "[[maybe_unused]] static inline void Fc3MetalSetDepthBias(const TEnc& enc, float bias, float slope, float clamp) {\n"
-                          "  if (!enc) return;\n"
+                          "[[maybe_unused]] static inline void Fc3MetalSetDepthBias(TEnc&& enc, float bias, float slope, float clamp) {\n"
+                          "  if constexpr (std::is_pointer_v<std::decay_t<TEnc>>) { if (!enc) return; }\n"
                           "  static const float kBiasScale = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_SCALE\", 4.0f);\n"
                           "  static const float kBiasAdd = Fc3DbEnvFloat(\"FC3_DEPTH_BIAS_ADD\", 0.0f);\n"
                           "  static const float kSlopeScale = Fc3DbEnvFloat(\"FC3_SLOPE_BIAS_SCALE\", 1.0f);\n"
@@ -5359,7 +5388,11 @@ jobs:
                           "      }\n"
                           "    }\n"
                           "  }\n"
-                          "  enc->setDepthBias(out_bias, out_slope, clamp);\n"
+                          "  if constexpr (std::is_pointer_v<std::decay_t<TEnc>>) {\n"
+                          "    enc->setDepthBias(out_bias, out_slope, clamp);\n"
+                          "  } else {\n"
+                          "    enc.setDepthBias(out_bias, out_slope, clamp);\n"
+                          "  }\n"
                           "}\n"
                           "}  // namespace xe\n"
                       )
@@ -5755,7 +5788,7 @@ jobs:
                           shutil.copy2(built, dst)
           PYEOF
 
-          FC3_APPLIED_PATCHES="$FC3_APPLIED_PATCHES" \
+          FC3_APPLIED_PATCHES="$FC3_APPLIED_PATCHES" FC3_SKIPPED_PATCHES="$FC3_SKIPPED_PATCHES" \
           XENIOS_SOURCE="$PWD/deps/XeniOS" \
           XENIOS_BUILD="$PWD/deps/XeniOS/build-ios" \
           REXGLUE_SDK="$REXGLUE_SDK_ROOT" \
@@ -5780,7 +5813,13 @@ jobs:
             if bash /tmp/fc3_build_xenios_once.sh "HEAD"; then
               echo "[XENIOS-SUCCESS] Built fresh upstream XeniOS HEAD cleanly!" | tee -a build_logs/opt_audit.log
             else
-              echo "[XENIOS-FALLBACK] Fresh upstream HEAD failed (see build logs) -> falling back cleanly to 0761cac!" | tee -a build_logs/opt_audit.log
+              echo "[XENIOS-FALLBACK] Fresh upstream HEAD failed -> dumping error tails into opt_audit.log and falling back cleanly to 0761cac!" | tee -a build_logs/opt_audit.log
+              {
+                echo "=== [HEAD-FAIL-TAIL xenios_ios_build.log] ==="
+                tail -n 35 build_logs/xenios_ios_build.log 2>/dev/null || true
+                echo "=== [HEAD-FAIL-TAIL metal_driver_build.log] ==="
+                tail -n 35 build_logs/metal_driver_build.log 2>/dev/null || true
+              } >> build_logs/opt_audit.log
               bash /tmp/fc3_build_xenios_once.sh "0761cac"
             fi
           else
@@ -5798,7 +5837,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v14-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v15-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -6105,7 +6144,7 @@ jobs:
 
           (
             cd dist
-            zip -1 -r -y -q "FarCry3-iOS-A19-v28-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
+            zip -1 -r -y -q "FarCry3-iOS-A19-v29-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 

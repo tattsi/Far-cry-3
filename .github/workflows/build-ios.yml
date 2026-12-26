@@ -1,11 +1,11 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v13 + FC3_CFG_V27: ResolveReadWatch fix + latest_auto/0761cac + scribble 0xFF + TU5 update_root)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v14 + FC3_CFG_V28: zero-wipe shader cache + live FC3_READWATCH_FIX toggle + fast 0761cac)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
   workflow_dispatch:
     inputs:
       build_mode:
-        description: "Режим (full_ipa — собрать .ipa с ccache; audit_only_1min — 30-сек дамп исходников XeniOS Metal + Xenith + ReXGlue update: без компиляции)"
+        description: "Режим (full_ipa — собрать .ipa с ccache; audit_only_1min — 30-сек аудит F-Cry3-NX (Switch) + совместимость XeniOS HEAD для чистой графики)"
         required: true
         default: "full_ipa"
         type: choice
@@ -38,9 +38,9 @@ on:
           - "30"
           - "60"
       xenios_rev:
-        description: "Версия XeniOS Metal (latest_auto — свежий upstream HEAD с 900+ фиксов и авто-откатом на 0761cac; 0761cac — проверенный билд)"
+        description: "Версия XeniOS Metal (0761cac — быстрый проверенный билд без холостой попытки HEAD; latest_auto — пробовать HEAD с откатом)"
         required: true
-        default: "latest_auto"
+        default: "0761cac"
         type: choice
         options:
           - latest_auto
@@ -170,66 +170,46 @@ jobs:
             echo "[UPSTREAM] $repo_dir @ $sha" | tee -a build_logs/opt_audit.log
           done
 
-      - name: Fast 30-sec XeniOS Metal + Xenith + ReXGlue update_root audit (no compile)
+      - name: Fast 30-sec F-Cry3-NX (Switch) + XeniOS HEAD clean-graphics audit (no compile)
         if: ${{ github.event.inputs.build_mode == 'audit_only_1min' }}
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          XENIOS_REV: ${{ github.event.inputs.xenios_rev }}
         run: |
           set -euo pipefail
-          mkdir -p build_logs deps/XeniOS_audit deps/rexglue_audit
+          mkdir -p build_logs deps/fcry3_nx_audit deps/xenios_head_audit
 
-          # 1. Sparse-clone XeniOS (0761cac) + ReXGlue 0.13.1 in parallel (no submodules -> ~5 sec!)
+          # 1. Parallel shallow clone: F-Cry3-NX (depth 40, no submodules) + XeniOS HEAD (sparse Metal/GPU) + Xenith commits API
           (
-            TARGET_REF="0761cac"
-            FULL_SHA=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
-              "https://api.github.com/repos/xenios-jp/XeniOS/commits/$TARGET_REF" \
-              | python3 -c "import sys,json; print(json.load(sys.stdin).get('sha',''))" || true)
-            git -C deps/XeniOS_audit init -q
-            git -C deps/XeniOS_audit remote add origin https://github.com/xenios-jp/XeniOS.git
-            git -C deps/XeniOS_audit config core.sparseCheckout true
-            cat > deps/XeniOS_audit/.git/info/sparse-checkout << 'SCEO'
+            git clone --depth 40 --filter=blob:none https://github.com/plv890/F-Cry3-NX.git deps/fcry3_nx_audit || true
+          ) &
+          PID_NX=$!
+
+          (
+            git -C deps/xenios_head_audit init -q
+            git -C deps/xenios_head_audit remote add origin https://github.com/xenios-jp/XeniOS.git
+            git -C deps/xenios_head_audit config core.sparseCheckout true
+            cat > deps/xenios_head_audit/.git/info/sparse-checkout << 'SCEO'
           src/xenia/gpu/gpu_flags.cc
-          src/xenia/gpu/command_processor.cc
           src/xenia/gpu/render_target_cache.h
           src/xenia/gpu/render_target_cache.cc
-          src/xenia/gpu/texture_cache.cc
-          src/xenia/gpu/draw_util.h
-          src/xenia/gpu/draw_util.cc
-          src/xenia/gpu/spirv_shader_translator.h
-          src/xenia/gpu/spirv_shader_translator.cc
           src/xenia/gpu/metal/
-          src/xenia/gpu/shaders/
           src/xenia/ui/metal/
+          src/xenia/ui/ios/game/
           SCEO
-            if [ ${#FULL_SHA} -eq 40 ]; then
-              git -C deps/XeniOS_audit fetch --depth 1 --filter=blob:none origin "$FULL_SHA"
-            else
-              git -C deps/XeniOS_audit fetch --depth 1 --filter=blob:none origin HEAD
-            fi
-            git -C deps/XeniOS_audit checkout -q FETCH_HEAD
+            git -C deps/xenios_head_audit fetch --depth 1 --filter=blob:none origin HEAD || true
+            git -C deps/xenios_head_audit checkout -q FETCH_HEAD || true
           ) &
-          PID_XEN=$!
+          PID_XH=$!
 
-          (
-            git clone --branch v0.13.1 --depth 1 --filter=blob:none --sparse \
-              https://github.com/rexglue/rexglue-sdk.git deps/rexglue_audit || true
-            if [ -d deps/rexglue_audit/.git ]; then
-              git -C deps/rexglue_audit sparse-checkout set src/app include/rex/app src/filesystem include/rex/filesystem src/runtime || true
-            fi
-          ) &
-          PID_REX=$!
-
-          # 2. Fetch upstream XeniOS commits since 0761cac (via GitHub API)
           curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
-            "https://api.github.com/repos/xenios-jp/XeniOS/compare/0761cac...HEAD" \
-            -o build_logs/_xenios_compare.json || true
+            "https://api.github.com/repos/ibuhs/Xenith/commits?per_page=20" \
+            -o build_logs/_xenith_commits.json || true
 
-          wait "$PID_XEN"
-          wait "$PID_REX" || true
+          wait "$PID_NX" || true
+          wait "$PID_XH" || true
 
           python3 - << 'PYEOF'
-          import json, os, re
+          import json, os, re, subprocess
 
           out = []
           def add(title, body):
@@ -243,7 +223,11 @@ jobs:
                   return txt[:limit] + f"\n... [TRUNCATED at {limit}/{len(txt)} bytes] ..."
               return txt
 
-          def grep_windows(p, patterns, before=4, after=26, max_chars=90000):
+          def run_cmd(cmd, cwd=None):
+              r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+              return r.returncode, (r.stdout + r.stderr).strip()
+
+          def grep_windows(p, patterns, before=3, after=18, max_chars=50000):
               if not os.path.isfile(p):
                   return f"[MISSING: {p}]"
               lines = open(p, encoding="utf-8", errors="replace").read().splitlines()
@@ -268,170 +252,188 @@ jobs:
                   total += len(blk)
               return "".join(parts) if parts else f"[NO MATCHES in {p} ({len(lines)} lines)]"
 
-          # 1. Upstream XeniOS commits since 0761cac
-          cmp_p = "build_logs/_xenios_compare.json"
-          if os.path.isfile(cmp_p):
-              try:
-                  data = json.load(open(cmp_p, encoding="utf-8"))
-                  commits = data.get("commits", [])
-                  lines_c = [f"Status={data.get('status')} ahead_by={data.get('ahead_by')} total_commits={len(commits)}"]
-                  for c in commits:
-                      sha = c.get("sha", "")[:9]
-                      cm = c.get("commit", {})
-                      dt = (cm.get("committer", {}) or {}).get("date", "")[:10]
-                      msg = (cm.get("message", "") or "").splitlines()[0]
-                      lines_c.append(f"  {sha} {dt} {msg}")
-                  add("1. XeniOS upstream commits 0761cac..HEAD", "\n".join(lines_c))
-              except Exception as ex:
-                  add("1. XeniOS upstream commits 0761cac..HEAD", f"Parse error: {ex}")
-              os.remove(cmp_p)
+          # ================= PART A: plv890/F-Cry3-NX (Switch repo) =================
+          nx = "deps/fcry3_nx_audit"
+          if os.path.isdir(os.path.join(nx, ".git")):
+              _, log_nx = run_cmd(["git", "log", "--date=short", "--pretty=format:%h %ad %s", "-n", "40"], cwd=nx)
+              add("A1. F-Cry3-NX recent commits (last 40)", log_nx)
 
-          # 2. Xenith metal-driver (ALL patches + scripts + shims)
-          xmd = "workspace/xenith/metal-driver"
-          if os.path.isdir(xmd):
+              # Full file inventory (excluding heavy vendor/thirdparty dirs)
               inv = []
-              for dp, dn, fns in os.walk(xmd):
-                  dn[:] = sorted(d for d in dn if d != ".git")
+              skip_dirs = {".git", "thirdparty", "third_party", "deko", "me", "build", "out", "libnx"}
+              for dp, dn, fns in os.walk(nx):
+                  dn[:] = sorted(d for d in dn if d not in skip_dirs)
                   for fn in sorted(fns):
                       fp = os.path.join(dp, fn)
-                      rel = os.path.relpath(fp, xmd)
+                      rel = os.path.relpath(fp, nx)
                       inv.append(f"  {rel} ({os.path.getsize(fp)} B)")
-              add("2a. Xenith metal-driver inventory", "\n".join(inv))
-              for dp, dn, fns in os.walk(xmd):
-                  dn[:] = sorted(d for d in dn if d != ".git")
-                  for fn in sorted(fns):
-                      if fn.endswith((".patch", ".sh", ".py", ".h", ".hh", ".c", ".cc", ".cpp", ".mm")):
-                          if fn.startswith("stb_"):
-                              continue
-                          fp = os.path.join(dp, fn)
-                          rel = os.path.relpath(fp, xmd)
-                          add(f"2b. xenith/metal-driver/{rel}", read_file(fp, limit=35000))
+              add("A2. F-Cry3-NX repo inventory", "\n".join(inv[:400]))
 
-          # 3. Donor main.mm + renderer_options.h + ReXGlue 0.13.1 update_root / VFS mount
-          add("3a. ios-shell-donor/ios-app/main.mm", read_file("workspace/ios-shell-donor/ios-app/main.mm", limit=25000))
-          add("3b. ios-shell-donor/renderer_options.h", read_file("workspace/ios-shell-donor/renderer_options.h", limit=15000))
-          if os.path.isdir("deps/rexglue_audit"):
-              rex_hits = []
-              for dp, dn, fns in os.walk("deps/rexglue_audit"):
-                  dn[:] = sorted(d for d in dn if d != ".git")
-                  for fn in sorted(fns):
-                      if fn.endswith((".h", ".cc", ".cpp")):
-                          fp = os.path.join(dp, fn)
-                          rel = os.path.relpath(fp, "deps/rexglue_audit")
-                          txt = open(fp, encoding="utf-8", errors="replace").read()
-                          if any(k in txt for k in ("update_root", "game_root", "update:", "MountSymbolicLink", "RegisterDevice", "OnTitleLaunch")):
-                              rex_hits.append(f"### {rel} ###\n" + grep_windows(
-                                  fp,
-                                  [r"update_root", r"game_root", r"update:", r"MountSymbolicLink", r"RegisterDevice", r"OnTitleLaunch", r"TitleApp"],
-                                  before=3, after=14, max_chars=12000
-                              ))
-              add("3c. ReXGlue 0.13.1 update_root & VFS mount audit", "\n".join(rex_hits)[:45000])
-
-          # 4. XeniOS file inventory (metal/ + shaders/)
-          xroot = "deps/XeniOS_audit"
-          x_inv = []
-          for sub in ("src/xenia/gpu/metal", "src/xenia/gpu/shaders", "src/xenia/ui/metal"):
-              sp = os.path.join(xroot, sub)
-              if os.path.isdir(sp):
-                  for dp, dn, fns in os.walk(sp):
+              # Docs + README
+              doc_parts = []
+              for top_doc in ("README.md", "CHANGELOG.md"):
+                  p = os.path.join(nx, top_doc)
+                  if os.path.isfile(p):
+                      doc_parts.append(f"### {top_doc} ###\n" + read_file(p, limit=18000))
+              docs_dir = os.path.join(nx, "docs")
+              if os.path.isdir(docs_dir):
+                  for dp, dn, fns in os.walk(docs_dir):
                       dn.sort()
                       for fn in sorted(fns):
+                          if fn.endswith((".md", ".txt")):
+                              fp = os.path.join(dp, fn)
+                              rel = os.path.relpath(fp, nx)
+                              doc_parts.append(f"### {rel} ###\n" + read_file(fp, limit=30000))
+              add("A3. F-Cry3-NX docs & state", "\n\n".join(doc_parts)[:140000])
+
+              # All app/ source, config, manifest, hooks, shaders
+              app_dir = os.path.join(nx, "app")
+              if os.path.isdir(app_dir):
+                  app_parts = []
+                  for dp, dn, fns in os.walk(app_dir):
+                      dn[:] = sorted(d for d in dn if d not in skip_dirs)
+                      for fn in sorted(fns):
                           fp = os.path.join(dp, fn)
-                          x_inv.append(f"  {os.path.relpath(fp, xroot)} ({os.path.getsize(fp)} B)")
-          add("4. XeniOS 0761cac Metal & GPU shader inventory", "\n".join(x_inv))
+                          rel = os.path.relpath(fp, nx)
+                          if fn == "overrides.toml":
+                              # Dump ALL non-empty / non-trivial entries & all [[midasm_hook]] sections
+                              lns = open(fp, encoding="utf-8", errors="replace").read().splitlines()
+                              spec = [
+                                  f"L{i+1}: {l}" for i, l in enumerate(lns)
+                                  if l.strip() and not re.match(r'^"0x[0-9A-Fa-f]{8}"\s*=\s*\{\s*\}(?:\s*#.*)?$', l.strip())
+                              ]
+                              app_parts.append(f"### {rel} (NON-TRIVIAL, {len(spec)}/{len(lns)} lines) ###\n" + "\n".join(spec[:350]))
+                          elif fn.endswith((".h", ".hpp", ".c", ".cc", ".cpp", ".toml", ".txt", ".glsl", ".hlsl", ".slang", ".patch")) or fn == "CMakeLists.txt":
+                              app_parts.append(f"### {rel} ({os.path.getsize(fp)} B) ###\n" + read_file(fp, limit=85000))
+                  add("A4. F-Cry3-NX app/ sources, hooks, manifest & overrides", "\n\n".join(app_parts)[:240000])
 
-          # 5. gpu_flags.cc + render_target_cache.cc + command_processor.cc (InitResolveReadWatch)
-          add("5a. src/xenia/gpu/gpu_flags.cc (render_target_path & depth/resolve/alu)",
-              grep_windows(os.path.join(xroot, "src/xenia/gpu/gpu_flags.cc"),
-                           [r"render_target_path", r"readback", r"depth", r"xenos_sample_positions", r"alu_", r"half_pixel", r"anisotropic"],
-                           before=2, after=12, max_chars=25000))
-          add("5b. src/xenia/gpu/render_target_cache.cc (path / depth24 / direct_host_resolve / 7e3 / clear)",
-              grep_windows(os.path.join(xroot, "src/xenia/gpu/render_target_cache.cc"),
-                           [r"render_target_path", r"GetPath\(", r"kPixelShaderInterlock", r"kHostRenderTargets", r"depth_float24",
-                            r"direct_host_resolve", r"7e3", r"8888_reuse", r"aliased_depth", r"depth_clear_retarget",
-                            r"depth_transfer_not_equal", r"edram_ranges_from_scissor"],
-                           before=4, after=22, max_chars=65000))
-          add("5c. src/xenia/gpu/command_processor.cc (InitResolveReadWatch / readback)",
-              grep_windows(os.path.join(xroot, "src/xenia/gpu/command_processor.cc"),
-                           [r"InitResolveReadWatch", r"readback_resolve", r"ResolveReadWatch"],
-                           before=4, after=22, max_chars=20000))
-
-          # 6. Metal RenderTargetCache
-          add("6a. metal_render_target_cache.h",
-              read_file(os.path.join(xroot, "src/xenia/gpu/metal/metal_render_target_cache.h"), limit=45000))
-          add("6b. metal_render_target_cache.cc (render_target_path / resolve / depth24 / 7e3 / gamma / msaa / transfer / clear / load)",
-              grep_windows(os.path.join(xroot, "src/xenia/gpu/metal/metal_render_target_cache.cc"),
-                           [r"render_target_path", r"GetPath\(", r"PixelShaderInterlock", r"kHostRenderTargets", r"ROV",
-                            r"PerformResolve", r"Resolve", r"direct_host_resolve", r"depth", r"D24", r"k24_8",
-                            r"7e3", r"gamma", r"rt16", r"fetch_blend", r"Transfer", r"edram", r"Clear", r"store_dontcare",
-                            r"tile", r"8x8", r"80x16", r"sample_mask", r"msaa", r"k2X", r"k4X"],
-                           before=4, after=26, max_chars=130000))
-
-          # 7. Metal Transfer Encoder (FULL)
-          add("7a. metal_transfer_encoder.h",
-              read_file(os.path.join(xroot, "src/xenia/gpu/metal/metal_transfer_encoder.h"), limit=20000))
-          add("7b. metal_transfer_encoder.cc",
-              read_file(os.path.join(xroot, "src/xenia/gpu/metal/metal_transfer_encoder.cc"), limit=65000))
-
-          # 8. Metal Command Processor
-          add("8. metal_command_processor.cc (Resolve / ReadWatch / depth / A2M / barrier / texture / render pass)",
-              grep_windows(os.path.join(xroot, "src/xenia/gpu/metal/metal_command_processor.cc"),
-                           [r"InitResolveReadWatch", r"Resolve", r"readback", r"alpha_to_mask", r"setDepthBias",
-                            r"depth_bias", r"render_target_path", r"barrier", r"memoryBarrier", r"textureBarrier",
-                            r"sample_position", r"msaa", r"stand_in_exact_depth", r"skip_no_effect",
-                            r"Submit", r"Flush", r"EndRenderPass", r"WaitFor"],
-                           before=4, after=24, max_chars=110000))
-
-          # 9. Metal Shader & Pipeline Cache
-          add("9a. metal_shader.cc",
-              read_file(os.path.join(xroot, "src/xenia/gpu/metal/metal_shader.cc"), limit=55000))
-          add("9b. metal_pipeline_cache.cc (spirv2air / finite / a2m / depth / msaa / sample / blend / fetch)",
-              grep_windows(os.path.join(xroot, "src/xenia/gpu/metal/metal_pipeline_cache.cc"),
-                           [r"spirv2air", r"finite_multiply", r"alpha_to_mask", r"alphaToCoverage", r"sample",
-                            r"depth", r"stencil", r"blend", r"bake_fetch", r"rasterSampleCount", r"pixelFormat"],
-                           before=3, after=20, max_chars=75000))
-
-          # 10. Metal Texture Cache
-          add("10. metal_texture_cache.cc (Resolve / D24 / depth / tile / 8x8 / format / load / sampler / view)",
-              grep_windows(os.path.join(xroot, "src/xenia/gpu/metal/metal_texture_cache.cc"),
-                           [r"D24", r"k24_8", r"depth", r"Resolve", r"IsResolved", r"tile", r"Tile", r"8x8", r"32x32",
-                            r"LoadTexture", r"RequestView", r"GetHostFormat", r"swizzle", r"7e3", r"gamma",
-                            r"border", r"aniso", r"mip", r"lod", r"k16_16", r"k16_16_16_16"],
-                           before=3, after=20, max_chars=95000))
-
-          # 11. SPIR-V Shader Translator
-          add("11. spirv_shader_translator.cc (tfetch / LOD / derivative / offset / depth24 / A2M / sample / 7e3 / round)",
-              grep_windows(os.path.join(xroot, "src/xenia/gpu/spirv_shader_translator.cc"),
-                           [r"alpha_to_mask", r"depth_float24", r"spirv_fine_derivatives", r"OpDPdx", r"OpDPdy",
-                            r"ProcessTextureFetch", r"tfetch", r"use_computed_lod", r"use_register_lod",
-                            r"offset_x", r"ConstOffset", r"sample_position", r"half_pixel_offset",
-                            r"7e3", r"gamma", r"snorm", r"memexport", r"edram", r"PixelShaderInterlock"],
-                           before=3, after=20, max_chars=95000))
-
-          # 12. Key resolve / transfer / depth24 shaders
-          sh_parts = []
-          for sub in ("src/xenia/gpu/metal/shaders", "src/xenia/gpu/shaders"):
-              sp = os.path.join(xroot, sub)
-              if not os.path.isdir(sp):
-                  continue
-              for dp, dn, fns in os.walk(sp):
-                  dn.sort()
-                  for fn in sorted(fns):
-                      low = fn.lower()
-                      if low.endswith((".xesl", ".xesli", ".metal", ".hlsl", ".glsl")) and any(
-                          k in low for k in ("resolve", "depth", "edram", "transfer", "tile", "24", "7e3", "gamma", "msaa")
-                      ):
+              # Search sdk/ and patches/ for FC3/Dunia/graphics/shader/flicker/artifact/memory/video/audio fixes
+              sdk_hits = []
+              kw_re = re.compile(
+                  r"(fc3|farcry|far.?cry|dunia|5553088|flicker|artifact|scribble|depth.?bias|alpha.?to.?mask|"
+                  r"7e3|readback|allocrange|xhttp|dirty.?disc|gpuwait|60.?fps|vblank|vdswap|shadow|fog|bloom|"
+                  r"post.?process|half.?pixel|sample.?pos|d24|float24|edram|resolve)",
+                  re.I
+              )
+              for sub in ("patches", "config", "sdk/src"):
+                  sp = os.path.join(nx, sub)
+                  if not os.path.isdir(sp):
+                      continue
+                  for dp, dn, fns in os.walk(sp):
+                      dn[:] = sorted(d for d in dn if d not in skip_dirs)
+                      for fn in sorted(fns):
+                          if not fn.endswith((".h", ".hpp", ".c", ".cc", ".cpp", ".patch", ".toml", ".glsl", ".hlsl")):
+                              continue
                           fp = os.path.join(dp, fn)
-                          rel = os.path.relpath(fp, xroot)
-                          sh_parts.append(f"### {rel} ###\n" + read_file(fp, limit=12000))
-          add("12. Relevant GPU resolve/depth/edram/transfer shaders", "\n".join(sh_parts)[:90000])
+                          rel = os.path.relpath(fp, nx)
+                          txt = open(fp, encoding="utf-8", errors="replace").read()
+                          if sub in ("patches", "config"):
+                              sdk_hits.append(f"### {rel} ###\n" + read_file(fp, limit=18000))
+                          elif kw_re.search(txt):
+                              # Focus on FC3/Dunia-specific comments or patches in sdk/src
+                              fc3_spec = re.compile(r"(fc3|farcry|far.?cry|dunia|5553088|dirty.?disc|scribble|0x190|flicker|artifact|hack|workaround|bug|fix)", re.I)
+                              if fc3_spec.search(txt):
+                                  w = grep_windows(
+                                      fp,
+                                      [r"fc3", r"farcry", r"far.?cry", r"dunia", r"5553088", r"dirty.?disc", r"scribble", r"0x190", r"flicker", r"artifact", r"depth_bias", r"alpha_to_mask"],
+                                      before=2, after=12, max_chars=9000
+                                  )
+                                  if "[NO MATCHES" not in w:
+                                      sdk_hits.append(f"### {rel} ###\n" + w)
+              add("A5. F-Cry3-NX sdk/src & patches/ FC3/Dunia/graphics matches", "\n\n".join(sdk_hits)[:140000])
+          else:
+              add("A1. F-Cry3-NX", "[FAILED TO CLONE plv890/F-Cry3-NX]")
+
+          # ================= PART B: XeniOS HEAD vs Xenith compatibility =================
+          xc_p = "build_logs/_xenith_commits.json"
+          if os.path.isfile(xc_p):
+              try:
+                  j = json.load(open(xc_p, encoding="utf-8"))
+                  if isinstance(j, list):
+                      cl = []
+                      for c in j:
+                          sha = c.get("sha", "")[:9]
+                          cm = c.get("commit", {})
+                          dt = (cm.get("committer", {}) or {}).get("date", "")[:10]
+                          msg = (cm.get("message", "") or "").splitlines()[0]
+                          cl.append(f"  {sha} {dt} {msg}")
+                      add("B1. ibuhs/Xenith recent commits (last 20)", "\n".join(cl))
+              except Exception as ex:
+                  add("B1. ibuhs/Xenith recent commits", f"Parse error: {ex}")
+              os.remove(xc_p)
+
+          xh = "deps/xenios_head_audit"
+          if os.path.isdir(os.path.join(xh, ".git")):
+              _, xh_head = run_cmd(["git", "log", "-1", "--format=%h %ci %s"], cwd=xh)
+              add("B2. XeniOS HEAD revision", xh_head)
+
+              # Inventory of Metal/UI files in XeniOS HEAD
+              xh_inv = []
+              for sub in ("src/xenia/gpu/metal", "src/xenia/ui/metal", "src/xenia/ui/ios/game"):
+                  sp = os.path.join(xh, sub)
+                  if os.path.isdir(sp):
+                      for dp, dn, fns in os.walk(sp):
+                          dn.sort()
+                          for fn in sorted(fns):
+                              fp = os.path.join(dp, fn)
+                              xh_inv.append(f"  {os.path.relpath(fp, xh)} ({os.path.getsize(fp)} B)")
+              add("B3. XeniOS HEAD Metal/UI inventory", "\n".join(xh_inv))
+
+              # Dry-run every Xenith patch against XeniOS HEAD!
+              p_rep = []
+              pdir = "workspace/xenith/metal-driver/patches"
+              if os.path.isdir(pdir):
+                  for fn in sorted(os.listdir(pdir)):
+                      if not fn.endswith(".patch"):
+                          continue
+                      pp = os.path.abspath(os.path.join(pdir, fn))
+                      rc1, o1 = run_cmd(["git", "apply", "--check", pp], cwd=xh)
+                      rc_rev, _ = run_cmd(["git", "apply", "--reverse", "--check", pp], cwd=xh)
+                      p_rep.append(f"  {fn}: apply_check={rc1}, reverse_check={rc_rev}")
+                      if rc1 != 0:
+                          p_rep.append("    err: " + o1.replace("\n", " | ")[:400])
+              add("B4. Xenith patches dry-run on XeniOS HEAD", "\n".join(p_rep))
+
+              # Key XeniOS HEAD CMakeLists + headers + metal_driver.mm full tail + metal_command_processor.cc setDepthBias/ResolveReadWatch
+              add("B5a. XeniOS HEAD src/xenia/gpu/metal/CMakeLists.txt",
+                  read_file(os.path.join(xh, "src/xenia/gpu/metal/CMakeLists.txt"), limit=15000))
+              add("B5b. XeniOS HEAD src/xenia/ui/metal/CMakeLists.txt",
+                  read_file(os.path.join(xh, "src/xenia/ui/metal/CMakeLists.txt"), limit=15000))
+              add("B5c. XeniOS HEAD metal_graphics_system.h + metal_compile_activity.h + metal_presenter.h + surface_ios.h",
+                  "\n\n".join([
+                      "### metal_graphics_system.h ###\n" + read_file(os.path.join(xh, "src/xenia/gpu/metal/metal_graphics_system.h"), limit=8000),
+                      "### metal_compile_activity.h ###\n" + read_file(os.path.join(xh, "src/xenia/gpu/metal/metal_compile_activity.h"), limit=12000),
+                      "### metal_presenter.h ###\n" + read_file(os.path.join(xh, "src/xenia/ui/metal/metal_presenter.h"), limit=12000),
+                      "### surface_ios.h ###\n" + read_file(os.path.join(xh, "src/xenia/ui/ios/game/surface_ios.h"), limit=8000),
+                  ]))
+              add("B5d. XeniOS HEAD metal_command_processor.cc (setDepthBias / alpha_to_mask / ResolveReadWatch / stand_in / encode_thread)",
+                  grep_windows(
+                      os.path.join(xh, "src/xenia/gpu/metal/metal_command_processor.cc"),
+                      [r"setDepthBias", r"alpha_to_mask", r"ResolveReadWatch", r"resolve_read_callback_", r"metal_stand_in_", r"metal_encode_thread"],
+                      before=4, after=18, max_chars=45000
+                  ))
+              add("B5e. XeniOS HEAD metal_render_target_cache.cc (xenos_sample_positions / setSamplePositions / GetRenderPassDescriptor / metal_render_area_draws_only)",
+                  grep_windows(
+                      os.path.join(xh, "src/xenia/gpu/metal/metal_render_target_cache.cc"),
+                      [r"xenos_sample_positions", r"setSamplePositions", r"dummy_color_target_", r"metal_render_area_draws_only", r"metal_strip_merge_constant_clears"],
+                      before=4, after=18, max_chars=30000
+                  ))
+              # Full tail of xenith metal_driver.mm + current build-ios.sh + recompile.py
+              md_mm = "workspace/xenith/metal-driver/metal_driver.mm"
+              if os.path.isfile(md_mm):
+                  md_txt = open(md_mm, encoding="utf-8", errors="replace").read()
+                  add("B6a. xenith/metal-driver/metal_driver.mm (tail from byte 30000)", md_txt[30000:])
+              add("B6b. xenith/metal-driver/build-ios.sh", read_file("workspace/xenith/metal-driver/build-ios.sh", limit=10000))
+              add("B6c. xenith/metal-driver/recompile.py", read_file("workspace/xenith/metal-driver/recompile.py", limit=10000))
+          else:
+              add("B2. XeniOS HEAD", "[FAILED TO CLONE XeniOS HEAD]")
 
           full = "".join(out)
-          with open("build_logs/metal_8x8_audit.txt", "w", encoding="utf-8") as f:
+          with open("build_logs/fc3_nx_and_head_audit.txt", "w", encoding="utf-8") as f:
               f.write(full)
-          print(f"[OK] Wrote build_logs/metal_8x8_audit.txt ({len(full)} bytes, {full.count(chr(10))} lines)")
+          print(f"[OK] Wrote build_logs/fc3_nx_and_head_audit.txt ({len(full)} bytes, {full.count(chr(10))} lines)")
           PYEOF
-          rm -rf deps/XeniOS_audit deps/rexglue_audit
+          rm -rf deps/fcry3_nx_audit deps/xenios_head_audit
 
       - name: Locate or fetch Far Cry 3 default.xex & Title Update 5
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -737,7 +739,7 @@ jobs:
           metal_profile = "ultra"  # профиль safe удалён — всегда ultra
           def_fp16 = "1" if os.environ.get("FP16_PS", "0") == "1" else "0"
           # Подпись сборки: при её смене fc3_env.txt перегенерируется (старый уходит в fc3_env.bak.txt)
-          cfg_sig = f"V27-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
+          cfg_sig = f"V28-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
           if res_preset == "640x480":
               def_res_w, def_res_h, def_res_hidef = "640", "480", "0"
           elif res_preset == "1280x720":
@@ -2933,6 +2935,7 @@ jobs:
               "#import <dispatch/dispatch.h>",
               "#include <atomic>",
               "#include <cctype>",
+              "#include <cstring>",
               "#include <dlfcn.h>",
               "#include <filesystem>",
               "#include <pthread/qos.h>",
@@ -3079,7 +3082,7 @@ jobs:
                     }}
                     NSString* defCfg =
                         @"# FC3_CFG_{cfg_sig}\\n"
-                         "# Far Cry 3 iOS A19 V27 (ResolveReadWatch fix + scribble 0xFF + TU5 update: + Xenos sample pos)\\n"
+                         "# Far Cry 3 iOS A19 V28 (zero-wipe cache + live FC3_READWATCH_FIX + scribble 0xFF + TU5 update:)\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
@@ -3096,9 +3099,11 @@ jobs:
                          "FC3_IGNORE_NULL_CALL=1\\n"
                          "FC3_FAULT_SHIELD=1\\n"
                          "FC3_CLEAR_SHADER_CACHE=0\\n"
-                         "# 1 = стоковый Xenos alpha-to-mask, 0 = ровный без дизера\\n"
-                         "FC3_A2M_DITHER=1\\n"
-                         "FC3_DEPTH_BIAS_SCALE=1.0\\n"
+                         "# 0 = быстрый путь (30 FPS без простоев GPU); 1 = строгий sync ResolveReadWatch (если вернутся 8x8 кубики)\\n"
+                         "FC3_READWATCH_FIX=0\\n"
+                         "# 0 = без мерцания/шахматки на листве, 1 = стоковый Xenos\\n"
+                         "FC3_A2M_DITHER=0\\n"
+                         "FC3_DEPTH_BIAS_SCALE=4.0\\n"
                          "FC3_DEPTH_BIAS_ADD=0.0\\n"
                          "FC3_SLOPE_BIAS_SCALE=1.0\\n"
                          "FC3_SLOPE_BIAS_ADD=0.0\\n"
@@ -3106,16 +3111,19 @@ jobs:
                          "--async_shader_compilation=true\\n"
                          "--store_shaders=true\\n"
                          "--metal_bake_fetch_state=false\\n"
-                         "--metal_pipeline_creation_threads=2\\n"
-                         "--metal_compile_thread_qos=utility\\n"
+                         "--metal_pipeline_creation_threads=4\\n"
+                         "--metal_compile_thread_qos=default\\n"
                          "--metal_presenter_force_10bpc=false\\n"
                          "--anisotropic_override=-1\\n"
                          "--occlusion_query=strict\\n"
+                         "--submit_on_primary_buffer_end=false\\n"
                          "--depth_float24_convert_in_pixel_shader=false\\n"
                          "--execute_unclipped_draw_vs_on_cpu=true\\n"
                          "--readback_resolve=true\\n"
                          "--xenos_sample_positions=true\\n"
-                         "--gpu_allow_invalid_upload_range=true\\n";
+                         "--gpu_allow_invalid_upload_range=true\\n"
+                         "# Раскомментируй на 10 сек, чтобы увидеть точную разбивку простоев GPU в логе:\\n"
+                         "# --metal_log_frame_gpu_waits=true\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                   NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
@@ -3165,8 +3173,11 @@ jobs:
                   const char* scFp16 = getenv("FC3_FP16_PS") ?: "0";
                   const char* clearEnv = getenv("FC3_CLEAR_SHADER_CACHE");
                   const bool forceClear = (clearEnv && clearEnv[0] == '1');
-                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;a2m=%s;flags=%s;build={cfg_sig};drv=v13", scFp16,
-                                     (getenv("FC3_A2M_DITHER") ?: "0"), (getenv("FC3_METAL_FLAGS") ?: "")];
+                  const char* mFlagsEnv = getenv("FC3_METAL_FLAGS") ?: "";
+                  const int d24Ps = strstr(mFlagsEnv, "--depth_float24_convert_in_pixel_shader=true") ? 1 : 0;
+                  // V28: НЕ сносим .metallib при смене рантайм-флагов (occlusion_query, submit_on_primary_buffer_end, readwatch, a2m, sample_pos)!
+                  // Чистим только при смене реального байткода шейдеров (FP16, depth24-in-PS, смена драйвера) или FC3_CLEAR_SHADER_CACHE=1.
+                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;d24ps=%d;drv=v14", scFp16, d24Ps];
                   NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
                   NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
                   if (forceClear || (scPrev && ![scPrev isEqualToString:scSig])) {{
@@ -4979,7 +4990,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v13-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v14-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -5387,11 +5398,9 @@ jobs:
                   opt_lines.append("[WARN-A2M] alpha_to_mask site not found — checkerboard toggle inactive on this XeniOS rev\n")
                   print("::warning title=A2M patch inactive::alpha_to_mask site not found in metal_command_processor.cc")
 
-          # FC3 RESOLVE-READ-WATCH ROOT FIX (proven by metal_8x8_audit.txt):
-          # Xenith shim/xenia/memory.h::RegisterPhysicalMemoryReadCallback() returns nullptr because ReXGlue has no
-          # host read-watch, yet MetalCommandProcessor::ResolveReadWatchActive() never checked resolve_read_callback_
-          # and returned true! Result: every GPU Resolve & MemExport skipped resolve_unwatched_last_submission_,
-          # GetHeldGpuWritesSubmission() returned 0, and CPU read stale/half-finished GPU resolves without waiting!
+          # FC3 RESOLVE-READ-WATCH LIVE TOGGLE (FC3_READWATCH_FIX=0/1 in fc3_env.txt, cached once, zero overhead):
+          # 0 = fast V26 behavior (no forced GPU stall on every resolve -> 30 FPS)
+          # 1 = strict CPU-GPU sync when RegisterPhysicalMemoryReadCallback returns nullptr
           mcp_rw = "deps/XeniOS/src/xenia/gpu/metal/metal_command_processor.cc"
           if os.path.isfile(mcp_rw):
               rw_txt = open(mcp_rw, encoding="utf-8", errors="replace").read()
@@ -5400,18 +5409,26 @@ jobs:
                       r'(resolve_read_callback_\s*=\s*memory_->RegisterPhysicalMemoryReadCallback\s*\([^;]+;\s*\n)'
                   )
                   rw_txt, n_reg = pat_reg_cb.subn(
-                      r'\1  if (!resolve_read_callback_) {\n'
-                      r'    resolve_read_watch_disabled_.store(true, std::memory_order_relaxed);\n'
-                      r'    XELOGI("FC3-READWATCH-FIX: no host read watch -> disabled resolve read watch (holding GPU writes for CPU sync)");\n'
+                      r'\1  {\n'
+                      r'    const char* _rw_env = std::getenv("FC3_READWATCH_FIX");\n'
+                      r'    const bool _rw_fix = (_rw_env && _rw_env[0] == 49);\n'
+                      r'    if (_rw_fix && !resolve_read_callback_) {\n'
+                      r'      resolve_read_watch_disabled_.store(true, std::memory_order_relaxed);\n'
+                      r'      XELOGI("FC3-READWATCH-FIX=1: disabled resolve read watch (holding GPU writes for CPU sync)");\n'
+                      r'    } else {\n'
+                      r'      XELOGI("FC3-READWATCH-FIX=0: fast async resolve path active");\n'
+                      r'    }\n'
                       r'  }\n',
                       rw_txt,
                       count=1
                   )
                   pat_active = re.compile(
-                      r'(bool\s+MetalCommandProcessor::ResolveReadWatchActive\s*\(\s*\)\s*const\s*\{\s*\n[ \t]*return\s+)(resolve_page_owners_\s*&&)'
+                      r'(bool\s+MetalCommandProcessor::ResolveReadWatchActive\s*\(\s*\)\s*const\s*\{\s*\n[ \t]*)(return\s+resolve_page_owners_\s*&&)'
                   )
                   rw_txt, n_act = pat_active.subn(
-                      r'\1resolve_read_callback_ && \2',
+                      r'\1static const bool _fc3_rw_fix = []() { const char* e = std::getenv("FC3_READWATCH_FIX"); return e && e[0] == 49; }();\n'
+                      r'  if (_fc3_rw_fix && !resolve_read_callback_) return false;\n'
+                      r'  \2',
                       rw_txt,
                       count=1
                   )
@@ -5419,7 +5436,7 @@ jobs:
                       with open(mcp_rw, "w", encoding="utf-8") as f:
                           f.write(rw_txt)
                       opt_lines.append(
-                          f"[PATCH-READWATCH] Fixed ResolveReadWatch null-callback bug in metal_command_processor.cc "
+                          f"[PATCH-READWATCH] Added live FC3_READWATCH_FIX=0/1 toggle in metal_command_processor.cc "
                           f"(SetupContext={n_reg}, ResolveReadWatchActive={n_act})\n"
                       )
                   else:
@@ -5781,7 +5798,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v13-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v14-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -6088,17 +6105,17 @@ jobs:
 
           (
             cd dist
-            zip -1 -r -y -q "FarCry3-iOS-A19-v27-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
+            zip -1 -r -y -q "FarCry3-iOS-A19-v28-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 
-      - name: Upload 30-sec XeniOS Metal + Xenith + ReXGlue Audit
+      - name: Upload 30-sec F-Cry3-NX + XeniOS HEAD Clean-Graphics Audit
         if: ${{ github.event.inputs.build_mode == 'audit_only_1min' }}
         uses: actions/upload-artifact@v4
         with:
           name: fc3-turbo-audit
           path: |
-            build_logs/metal_8x8_audit.txt
+            build_logs/fc3_nx_and_head_audit.txt
             build_logs/opt_audit.log
           retention-days: 3
 

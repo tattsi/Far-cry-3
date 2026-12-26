@@ -1,4 +1,4 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v17 + FC3_CFG_V31: SPIR-V Pixel Output NaN/Inf Sanitizer + freeze-free XeniOS 2.4.8 defaults + FC3_GPU + resilient A2M fix)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v17 + FC3_CFG_V31: proven 30 FPS Metal base + SPIR-V NaN-Guard + RTT 128MB black-arms fix + resilient A2M + FC3_GPU)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -3123,13 +3123,12 @@ jobs:
                     }}
                     NSString* defCfg =
                         @"# FC3_CFG_{cfg_sig}\\n"
-                         "# Far Cry 3 iOS A19 V31 (SPIR-V NaN-Guard + XeniOS 2.4.8 freeze-free + scribble 205 + FC3_GPU)\\n"
+                         "# Far Cry 3 iOS A19 V31 (proven 30 FPS Metal base + SPIR-V NaN-Guard + RTT 128MB black-arms fix + A2M + FC3_GPU)\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
                          "FC3_SCRIBBLE_HEAP=1\\n"
-                         "# 205 (0xCD) = конечный float32 (не NaN); 255 (0xFF) = IEEE-754 NaN\\n"
-                         "FC3_SCRIBBLE_VALUE=205\\n"
+                         "FC3_SCRIBBLE_VALUE=255\\n"
                          "FC3_APU_DRIVER=remoteio\\n"
                          "# FC3_GPU=metal (или vulkan для теста через MoltenVK)\\n"
                          "FC3_GPU=metal\\n"
@@ -3138,7 +3137,7 @@ jobs:
                          "FC3_UNLOCK_FPS=1\\n"
                          "FC3_TARGET_FPS={def_fps}\\n"
                          "FC3_FP16_PS={def_fp16}\\n"
-                         "# 1 = санитайзер NaN/Inf на всех цветовых выходах PS (убирает чёрные 32x32 квадраты в блуме/SSAO)\\n"
+                         "# 1 = санитайзер NaN/Inf на всех цветовых выходах PS (убирает чёрные квадраты в блуме/освещении)\\n"
                          "FC3_NAN_GUARD=1\\n"
                          "FC3_QOS_BOOST=0\\n"
                          "FC3_GPUWAIT_YIELD=1\\n"
@@ -3155,12 +3154,10 @@ jobs:
                          "FC3_DEPTH_BIAS_SIGN=1.0\\n"
                          "--async_shader_compilation=true\\n"
                          "--store_shaders=true\\n"
-                         "--metal_encode_thread=false\\n"
-                         "--metal_bake_fetch_state=true\\n"
+                         "--metal_bake_fetch_state=false\\n"
                          "--metal_pipeline_creation_threads=4\\n"
                          "--metal_compile_thread_qos=default\\n"
                          "--metal_presenter_force_10bpc=false\\n"
-                         "--metal_presenter_hdr=false\\n"
                          "--anisotropic_override=-1\\n"
                          "--occlusion_query=fake\\n"
                          "--submit_on_primary_buffer_end=false\\n"
@@ -3168,12 +3165,7 @@ jobs:
                          "--execute_unclipped_draw_vs_on_cpu=true\\n"
                          "--readback_resolve=true\\n"
                          "--gpu_allow_invalid_upload_range=true\\n"
-                         "--metal_finite_multiply=false\\n"
-                         "--metal_finite_multiply_general_fallback=false\\n"
-                         "--metal_stand_in_exact_depth_stencil=false\\n"
-                         "--metal_stand_in_skip_depth_stencil_draws=false\\n"
-                         "# Раскомментируй на 10 сек, чтобы увидеть точную разбивку простоев GPU в логе:\\n"
-                         "# --metal_log_frame_gpu_waits=true\\n";
+                         "--texture_cache_memory_limit_render_to_texture=128\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                   }}
                   NSString* content = [NSString stringWithContentsOfFile:envPath encoding:NSUTF8StringEncoding error:nil];
@@ -5174,6 +5166,8 @@ jobs:
               # Open-world Jetsam safety for LiveContainer on iOS: 384/768 MB (not 512/1024)
               "texture_cache_memory_limit_soft": "384",
               "texture_cache_memory_limit_hard": "768",
+              # F-Cry3-NX root fix: 24 MB evicts small resolved skin/arm textures -> pitch-black arms in cage/caves!
+              "texture_cache_memory_limit_render_to_texture": "128",
               "async_shader_compilation": "true",
               "store_shaders": "true",
               "gpu_allow_invalid_fetch_constants": "true",

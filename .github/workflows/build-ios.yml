@@ -2905,6 +2905,14 @@ jobs:
                   count=1
               )
               assert n_rc == 1, f"Failed to patch recompile.py (n_rc={n_rc})"
+              rc_new = rc_new.replace(
+                  'errors = [l for l in err.splitlines() if "error:" in l][:6]\n            print("FAIL", os.path.basename(source)); print("\\n".join("   " + e[-230:] for e in errors))',
+                  'errors = [l for l in err.splitlines() if "error:" in l or "note:" in l][:20]\n            print("FAIL", os.path.basename(source)); print("\\n".join("   " + e for e in errors))'
+              )
+              rc_new = rc_new.replace(
+                  'print(f"{len(jobs)} sources, {failed} failed")',
+                  'print(f"{len(jobs)} sources, {failed} failed")\nif failed:\n    sys.exit(1)'
+              )
               compile(rc_new, rc_py_path, "exec")
               with open(rc_py_path, "w", encoding="utf-8") as f:
                   f.write(rc_new)
@@ -5070,7 +5078,8 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           TARGET_REF="$1"
-          rm -rf deps/XeniOS workspace/xenith/local/xenios-gpu/ios
+          rm -rf deps/XeniOS workspace/xenith/local/xenios-gpu
+          git -C workspace/xenith checkout -- metal-driver/shim 2>/dev/null || true
           mkdir -p deps/XeniOS
 
           FULL_SHA=$(curl -sSL -H "Authorization: Bearer $GH_TOKEN" \
@@ -5140,6 +5149,7 @@ jobs:
           # Базовые CVAR + Jetsam-лимиты iOS (дальше поверх накладывается ultra)
           cvar_overrides = {
               "metal_presenter_force_10bpc": "false",
+              "metal_presenter_hdr": "false",
               "metal_presenter_use_metalfx": "false",
               "guest_display_refresh_cap": "false",
               "metal_pipeline_creation_threads": "4",
@@ -5736,22 +5746,31 @@ jobs:
               if (t.endswith(".h") and any(k in t.lower() for k in ("shader", "bytecode", "generated/")))
               or ("shader" in t.lower() and "/" not in t and not any(k in t.lower() for k in ("shader-cc", "test", "trace")))
           ))
-          cas_targets = [t for t in shader_targets if "guest_output_bilinear" in t.lower()]
-          if cas_targets:
-              cas_res = subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + cas_targets, capture_output=True, text=True)
-              if cas_res.returncode != 0:
-                  print("[WARN-CAS] half3 CAS shader compile failed — reverting src/xenia/ui/shaders cleanly:\n", cas_res.stderr[-1000:])
-                  subprocess.run(["git", "checkout", "--", "src/xenia/ui/shaders"], check=False)
-                  subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + cas_targets, check=True)
-              else:
-                  print(f"[OK-CAS] 1-pass 5-tap half3 CAS compiled cleanly ({len(cas_targets)} target(s))!")
+          if os.environ.get("CAS_SHARPEN", "off") == "on":
+              cas_targets = [t for t in shader_targets if "guest_output_bilinear" in t.lower()]
+              if cas_targets:
+                  cas_res = subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + cas_targets, capture_output=True, text=True)
+                  if cas_res.returncode != 0:
+                      print("[WARN-CAS] half3 CAS shader compile failed — reverting src/xenia/ui/shaders cleanly:\n", cas_res.stderr[-1000:])
+                      subprocess.run(["git", "checkout", "--", "src/xenia/ui/shaders"], check=False)
+                      subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + cas_targets, check=True)
+                  else:
+                      print(f"[OK-CAS] 1-pass 5-tap half3 CAS compiled cleanly ({len(cas_targets)} target(s))!")
 
           for i in range(0, len(shader_targets), 100):
               subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + shader_targets[i:i + 100], check=True)
 
-          core_candidates = ["xenia-base", "xenia-ui", "xenia-gpu", "xenia-gpu-metal", "xenia-ui-metal"]
+          # xenia-gpu and xenia-gpu-metal are recompiled with -I.../shim by recompile.py (libxenia-gpu*.a are never linked!),
+          # so build only the static libs + shader_cache_version.h needed by build-ios.sh (saves ~2-3 min per build!).
+          core_candidates = [
+              "xenia-gpu-metal-shader-cache-version",
+              "xenia-base", "xenia-ui", "xenia-ui-metal",
+              "spirv2air", "airbc", "mtlb", "glslang-spirv",
+              "fmt", "snappy", "xxhash", "zlib-ng",
+          ]
           core_targets = [t for t in core_candidates if t in target_set]
-          subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + core_targets, check=True)
+          if core_targets:
+              subprocess.run(["ninja", "-C", "build-ios", f"-j{ncpu}"] + core_targets, check=True)
 
           needed_libs = [
               "libxenia-ui-metal.a", "libxenia-ui.a", "libxenia-base.a",
@@ -5788,13 +5807,311 @@ jobs:
                           shutil.copy2(built, dst)
           PYEOF
 
-          FC3_APPLIED_PATCHES="$FC3_APPLIED_PATCHES" FC3_SKIPPED_PATCHES="$FC3_SKIPPED_PATCHES" \
+          # Auto-heal Xenith shim headers on XeniOS HEAD if metal_command_processor.cc uses new Memory/Emulator/Kernel APIs
+          if [ "$TARGET_REF" = "HEAD" ]; then
+            python3 - << 'SHIMEOF'
+          import os, re, shlex, subprocess
+
+          build_dir = os.path.abspath("deps/XeniOS/build-ios")
+          xenios_src = os.path.abspath("deps/XeniOS/src")
+          shim_dir = os.path.abspath("workspace/xenith/metal-driver/shim")
+          audit_p = os.path.abspath("build_logs/opt_audit.log")
+          logs = []
+
+          def log(msg):
+              print(msg)
+              logs.append(msg + "\n")
+
+          # Extract exact compile command for metal_command_processor.cc from Ninja
+          cmds_txt = subprocess.run(
+              ["ninja", "-C", build_dir, "-t", "commands", "xenia-gpu-metal"],
+              capture_output=True, text=True
+          ).stdout
+          mcp_cmd = None
+          for ln in cmds_txt.splitlines():
+              if " -c " in ln and "metal_command_processor.cc" in ln:
+                  args = shlex.split(ln.split(" && ")[0])
+                  if args[-1].endswith("/metal_command_processor.cc"):
+                      cleaned, skip = [], 0
+                      for a in args[1:-1]:
+                          if skip:
+                              skip -= 1
+                              continue
+                          if a in ("-MT", "-MF", "-o"):
+                              skip = 1
+                              continue
+                          if a in ("-MD", "-c", "-g") or a.startswith("-flto"):
+                              continue
+                          cleaned.append(a)
+                      mcp_cmd = [args[0], "-I" + shim_dir, *cleaned, "-fsyntax-only", args[-1]]
+                      break
+
+          if not mcp_cmd:
+              log("[HEAD-SHIM] Could not find metal_command_processor.cc compile command in ninja")
+          else:
+              CLASS_MAP = {
+                  "xe::Memory": ("xenia/memory.h", "class Memory"),
+                  "xe::BaseHeap": ("xenia/memory.h", "class BaseHeap"),
+                  "xe::VirtualHeap": ("xenia/memory.h", "class VirtualHeap"),
+                  "xe::PhysicalHeap": ("xenia/memory.h", "class PhysicalHeap"),
+                  "xe::Emulator": ("xenia/emulator.h", "class Emulator"),
+                  "xe::kernel::KernelState": ("xenia/kernel/kernel_state.h", "class KernelState"),
+                  "xe::kernel::XThread": ("xenia/kernel/xthread.h", "class XThread"),
+                  "xe::kernel::UserModule": ("xenia/kernel/user_module.h", "class UserModule"),
+                  "xe::cpu::Processor": ("xenia/cpu/processor.h", "class Processor"),
+                  "xe::cpu::backend::Backend": ("xenia/cpu/processor.h", "class Backend"),
+              }
+              FILE_TO_CLASSES = {}
+              for _c, (_f, _) in CLASS_MAP.items():
+                  FILE_TO_CLASSES.setdefault(_f, []).append(_c)
+
+              def mark_params_maybe_unused(params):
+                  ps = params.strip()
+                  if not ps or ps == "void":
+                      return ps
+                  parts = []
+                  cur = []
+                  d_paren = 0
+                  d_angle = 0
+                  for ch in ps:
+                      if ch == '(':
+                          d_paren += 1
+                      elif ch == ')':
+                          d_paren = max(0, d_paren - 1)
+                      elif ch == '<':
+                          d_angle += 1
+                      elif ch == '>':
+                          d_angle = max(0, d_angle - 1)
+                      elif ch == ',' and d_paren == 0 and d_angle == 0:
+                          parts.append("".join(cur).strip())
+                          cur = []
+                          continue
+                      cur.append(ch)
+                  if cur:
+                      parts.append("".join(cur).strip())
+                  out_p = []
+                  for p in parts:
+                      if not p or p == "..." or "maybe_unused" in p:
+                          out_p.append(p)
+                      else:
+                          out_p.append("[[maybe_unused]] " + p)
+                  return ", ".join(out_p)
+
+              def default_ret_body(ret_t):
+                  rt = re.sub(r'\[\[[^\]]+\]\]', '', ret_t)
+                  rt = re.sub(r'\b(?:inline|virtual|static|constexpr|explicit)\b', '', rt).strip()
+                  if rt == "void":
+                      return "{}"
+                  if rt == "bool":
+                      return "{ return false; }"
+                  if rt.endswith("&") and not rt.endswith("&&"):
+                      base_t = rt[:-1].strip()
+                      base_t = re.sub(r'^\bconst\b\s*', '', base_t).strip()
+                      return f"{{ static {base_t} _s{{}}; return _s; }}"
+                  if "*" in rt:
+                      return "{ return nullptr; }"
+                  return "{ return {}; }"
+
+              def extract_class_body(txt, class_hdr):
+                  m = re.search(rf'(?m)^[ \t]*{re.escape(class_hdr)}\b[^{{;]*\{{', txt)
+                  if not m:
+                      return txt
+                  i = m.end()
+                  depth = 1
+                  n = len(txt)
+                  while i < n and depth > 0:
+                      c = txt[i]
+                      if c == '{':
+                          depth += 1
+                      elif c == '}':
+                          depth -= 1
+                      i += 1
+                  return txt[m.start():i]
+
+              def find_decl_in_real(real_hdr_path, class_hdr, member_name):
+                  if not os.path.isfile(real_hdr_path):
+                      return None
+                  full_txt = open(real_hdr_path, encoding="utf-8", errors="replace").read()
+                  scopes = [extract_class_body(full_txt, class_hdr), full_txt]
+                  for rtxt in scopes:
+                      # 1. Nested enum / enum class / struct definition
+                      m_blk = re.search(
+                          rf'(?m)^[ \t]*((?:enum(?:\s+class)?|struct)\s+{re.escape(member_name)}\b[^{{;]*\{{[^}}]*\}}\s*;)',
+                          rtxt, flags=re.S
+                      )
+                      if m_blk:
+                          return ("raw", m_blk.group(1).strip())
+                      # 2. Static constexpr / const scalar constant (must contain '=' and NOT be a function declaration!)
+                      m_const = re.search(
+                          rf'(?m)^[ \t]*((?:static\s+)?(?:constexpr|const)\s+[^;(\n]+?\b{re.escape(member_name)}\b\s*=\s*[^;\n]+;)',
+                          rtxt
+                      )
+                      if m_const:
+                          return ("raw", m_const.group(1).strip())
+                      m_using = re.search(
+                          rf'(?m)^[ \t]*((?:using\s+{re.escape(member_name)}\s*=|typedef\s+[^;]+\b{re.escape(member_name)})[^;]*;)',
+                          rtxt
+                      )
+                      if m_using:
+                          return ("typedef", " ".join(m_using.group(1).split()))
+                      # 3. Method declaration (handles [[nodiscard]], virtual, multi-line params, const/noexcept/override)
+                      m_fn = re.search(
+                          rf'(?m)^[ \t]*(?:\[\[[^\]]+\]\]\s*)*([A-Za-z0-9_:*&<> \t]+?)\b({re.escape(member_name)})\s*\(([^;{{}}]*)\)(\s*const)?(\s*noexcept)?(\s*override)?\s*(?:=\s*0\s*)?[;{{]',
+                          rtxt
+                      )
+                      if m_fn:
+                          ret_t = " ".join(m_fn.group(1).split())
+                          ret_t = re.sub(r'\b(?:virtual|explicit)\b', '', ret_t).strip()
+                          params = mark_params_maybe_unused(" ".join(m_fn.group(3).split()))
+                          is_const = " const" if m_fn.group(4) else ""
+                          is_noex = " noexcept" if m_fn.group(5) else ""
+                          if ret_t and not any(k in ret_t.split() for k in ("return", "if", "else", "for", "while", "using", "typedef")):
+                              return ("method", f"{ret_t} {member_name}({params}){is_const}{is_noex} {default_ret_body(ret_t)}")
+                  return None
+
+              def inject_into_class(shim_hdr_path, class_hdr, decl_line, kind="method", member_name=None):
+                  stxt = open(shim_hdr_path, encoding="utf-8", errors="replace").read()
+                  if decl_line in stxt:
+                      return False
+                  # Replace existing typedef/using if kind == "typedef" and member_name already exists
+                  if kind == "typedef" and member_name:
+                      pat_td = re.compile(
+                          rf'(?m)^[ \t]*(?:using\s+{re.escape(member_name)}\s*=|typedef\s+[^;]+\b{re.escape(member_name)})[^;]*;'
+                      )
+                      if pat_td.search(stxt):
+                          stxt = pat_td.sub("  " + decl_line, stxt, count=1)
+                          with open(shim_hdr_path, "w", encoding="utf-8") as f:
+                              f.write(stxt)
+                          return True
+                  # Handle forward-declared `class Emulator;`
+                  m_fwd = re.search(rf'(?m)^[ \t]*{re.escape(class_hdr)}\s*;', stxt)
+                  if m_fwd:
+                      rep = f"{class_hdr} {{\n public:\n  {decl_line}\n}};"
+                      stxt = stxt[:m_fwd.start()] + rep + stxt[m_fwd.end():]
+                      with open(shim_hdr_path, "w", encoding="utf-8") as f:
+                          f.write(stxt)
+                      return True
+                  # Handle empty one-liner `class VirtualHeap : public BaseHeap {};`
+                  m_one = re.search(rf'(?m)^([ \t]*{re.escape(class_hdr)}[^{{;\n]*\{{)\s*(\}};)', stxt)
+                  if m_one:
+                      rep = f"{m_one.group(1)}\n public:\n  {decl_line}\n{m_one.group(2)}"
+                      stxt = stxt[:m_one.start()] + rep + stxt[m_one.end():]
+                      with open(shim_hdr_path, "w", encoding="utf-8") as f:
+                          f.write(stxt)
+                      return True
+                  # Handle normal multi-line class with `public:`
+                  m_cls = re.search(rf'(?m)^[ \t]*{re.escape(class_hdr)}\b[^{{;]*\{{', stxt)
+                  if m_cls:
+                      m_pub = re.search(r'(?m)^[ \t]*public:\s*$', stxt[m_cls.end():m_cls.end() + 400])
+                      ins_pos = (m_cls.end() + m_pub.end()) if m_pub else m_cls.end()
+                      prefix = "\n  " if m_pub else "\n public:\n  "
+                      stxt = stxt[:ins_pos] + prefix + decl_line + stxt[ins_pos:]
+                      with open(shim_hdr_path, "w", encoding="utf-8") as f:
+                          f.write(stxt)
+                      return True
+                  return False
+
+              for attempt in range(1, 7):
+                  r = subprocess.run(mcp_cmd, cwd=build_dir, capture_output=True, text=True)
+                  if r.returncode == 0:
+                      log(f"[HEAD-SHIM] Preflight pass #{attempt}: metal_command_processor.cc syntax OK!")
+                      break
+                  err_lines = [l for l in r.stderr.splitlines() if "error:" in l or "note:" in l]
+                  log(f"=== [HEAD-SHIM-PREFLIGHT attempt #{attempt} ({len(err_lines)} diag lines)] ===")
+                  for el in err_lines[:30]:
+                      log("  " + el)
+
+                  changed = False
+                  # 0. Missing class PhysicalHeap in shim/xenia/memory.h
+                  if "PhysicalHeap" in r.stderr:
+                      sp = os.path.join(shim_dir, "xenia/memory.h")
+                      st = open(sp, encoding="utf-8").read()
+                      if "class PhysicalHeap" not in st and "class VirtualHeap" in st:
+                          st = st.replace("class VirtualHeap : public BaseHeap {};", "class VirtualHeap : public BaseHeap {};\nclass PhysicalHeap : public BaseHeap {};", 1)
+                          with open(sp, "w", encoding="utf-8") as f:
+                              f.write(st)
+                          log("[HEAD-SHIM-FIX] Added class PhysicalHeap : public BaseHeap to shim/xenia/memory.h")
+                          changed = True
+
+                  # 1. Missing enum member in PhysicalAccess
+                  for m in re.finditer(r"no member named '(\w+)' in 'xe::Memory::PhysicalAccess'", r.stderr):
+                      ev = m.group(1)
+                      sp = os.path.join(shim_dir, "xenia/memory.h")
+                      st = open(sp, encoding="utf-8").read()
+                      if ev not in st:
+                          st = st.replace("enum class PhysicalAccess {", f"enum class PhysicalAccess {{\n    {ev},", 1)
+                          with open(sp, "w", encoding="utf-8") as f:
+                              f.write(st)
+                          log(f"[HEAD-SHIM-FIX] Added PhysicalAccess::{ev} to shim/xenia/memory.h")
+                          changed = True
+
+                  # 2. Incomplete type xe::Emulator
+                  if "incomplete type 'xe::Emulator'" in r.stderr or "incomplete type 'class xe::Emulator'" in r.stderr:
+                      mcp_src = open(os.path.join(xenios_src, "xenia/gpu/metal/metal_command_processor.cc"), encoding="utf-8", errors="replace").read()
+                      emu_methods = sorted(set(re.findall(r'emulator\(\)->([A-Za-z0-9_]+)\s*\(', mcp_src)))
+                      real_eh = os.path.join(xenios_src, "xenia/emulator.h")
+                      shim_eh = os.path.join(shim_dir, "xenia/emulator.h")
+                      for em in emu_methods:
+                          found = find_decl_in_real(real_eh, "class Emulator", em)
+                          decl = found[1] if found else f"void {em}() {{}}"
+                          if inject_into_class(shim_eh, "class Emulator", decl):
+                              log(f"[HEAD-SHIM-FIX] Added xe::Emulator::{decl} to shim/xenia/emulator.h")
+                              changed = True
+
+                  # 3. Collect ALL (class, member) pairs from Clang errors + notes pointing into shim/
+                  missing_pairs = []
+                  for m in re.finditer(r"no (?:member|type) named '(\w+)' in '(?:class |struct )?([A-Za-z0-9_:]+)'", r.stderr):
+                      missing_pairs.append((m.group(2), m.group(1)))
+                  for m in re.finditer(r"no matching member function for call to '(\w+)'", r.stderr):
+                      missing_pairs.append(("xe::Memory", m.group(1)))
+                  # Clang `note:` lines inside shim/ for `too many/few arguments` or `cannot initialize parameter`
+                  for m in re.finditer(r"shim/(xenia/[^:\s]+):\d+:\d+:\s*note:\s*'(\w+)' declared here", r.stderr):
+                      rel_f, fn_nm = m.group(1), m.group(2)
+                      for c_nm in FILE_TO_CLASSES.get(rel_f, []):
+                          missing_pairs.append((c_nm, fn_nm))
+                  # Callback typedef mismatch (e.g., PhysicalMemoryReadCallback / PhysicalMemoryInvalidationCallback)
+                  if "PhysicalMemoryReadCallback" in r.stderr or "RegisterPhysicalMemoryReadCallback" in r.stderr:
+                      missing_pairs.append(("xe::Memory", "PhysicalMemoryReadCallback"))
+                      missing_pairs.append(("xe::Memory", "RegisterPhysicalMemoryReadCallback"))
+
+                  seen_p = set()
+                  for cls_nm, mem_nm in missing_pairs:
+                      if (cls_nm, mem_nm) in seen_p or cls_nm not in CLASS_MAP:
+                          continue
+                      seen_p.add((cls_nm, mem_nm))
+                      rel_h, cls_hdr = CLASS_MAP[cls_nm]
+                      real_h = os.path.join(xenios_src, rel_h)
+                      shim_h = os.path.join(shim_dir, rel_h)
+                      found = find_decl_in_real(real_h, cls_hdr, mem_nm)
+                      if found:
+                          if inject_into_class(shim_h, cls_hdr, found[1], kind=found[0], member_name=mem_nm):
+                              log(f"[HEAD-SHIM-FIX] Applied {cls_nm}::{mem_nm} ({found[0]}) -> `{found[1]}` into shim/{rel_h}")
+                              changed = True
+                      else:
+                          log(f"[HEAD-SHIM-MISS] Could not extract {cls_nm}::{mem_nm} from real {rel_h}")
+
+                  if not changed:
+                      log("[HEAD-SHIM] No further automatic shim fixes applicable.")
+                      break
+
+          with open(audit_p, "a", encoding="utf-8") as f:
+              f.write("".join(logs))
+          SHIMEOF
+          fi
+
+          BSH_RC=0
+          XENITH_JOBS="$(sysctl -n hw.ncpu)" FC3_APPLIED_PATCHES="$FC3_APPLIED_PATCHES" FC3_SKIPPED_PATCHES="$FC3_SKIPPED_PATCHES" \
           XENIOS_SOURCE="$PWD/deps/XeniOS" \
           XENIOS_BUILD="$PWD/deps/XeniOS/build-ios" \
           REXGLUE_SDK="$REXGLUE_SDK_ROOT" \
           REXGLUE_SOURCE="$PWD/workspace/fc3-ios/local/rexglue-source" \
             bash -eo pipefail workspace/xenith/metal-driver/build-ios.sh \
-            2>&1 | tee build_logs/metal_driver_build.log
+            2>&1 | tee build_logs/metal_driver_build.log || BSH_RC=$?
+          # Restore pristine shim so cache hashFiles('workspace/xenith/metal-driver/**') matches restore key AND 0761cac fallback is clean
+          git -C workspace/xenith checkout -- metal-driver/shim 2>/dev/null || true
+          if [ "$BSH_RC" -ne 0 ]; then
+            exit "$BSH_RC"
+          fi
 
           test -f workspace/xenith/local/xenios-gpu/ios/librexgpu-xenos-metal.dylib
 
@@ -5817,6 +6134,8 @@ jobs:
               {
                 echo "=== [HEAD-FAIL-TAIL xenios_ios_build.log] ==="
                 tail -n 35 build_logs/xenios_ios_build.log 2>/dev/null || true
+                echo "=== [HEAD-FAIL-HEAD metal_driver_build.log] ==="
+                head -n 60 build_logs/metal_driver_build.log 2>/dev/null || true
                 echo "=== [HEAD-FAIL-TAIL metal_driver_build.log] ==="
                 tail -n 35 build_logs/metal_driver_build.log 2>/dev/null || true
               } >> build_logs/opt_audit.log

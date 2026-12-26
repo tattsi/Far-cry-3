@@ -1,4 +1,4 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v16 + FC3_CFG_V30: XeniOS HEAD a743863 full link with trace_writer.cc + KernelState::title_id + encode_thread + zero-wipe cache)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v17 + FC3_CFG_V31: SPIR-V Pixel Output NaN/Inf Sanitizer + freeze-free XeniOS 2.4.8 defaults + FC3_GPU + resilient A2M fix)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -739,7 +739,7 @@ jobs:
           metal_profile = "ultra"  # профиль safe удалён — всегда ultra
           def_fp16 = "1" if os.environ.get("FP16_PS", "0") == "1" else "0"
           # Подпись сборки: при её смене fc3_env.txt перегенерируется (старый уходит в fc3_env.bak.txt)
-          cfg_sig = f"V30-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
+          cfg_sig = f"V31-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
           if res_preset == "640x480":
               def_res_w, def_res_h, def_res_hidef = "640", "480", "0"
           elif res_preset == "1280x720":
@@ -2963,6 +2963,10 @@ jobs:
               w_main = w_main.replace('#include "wolverine_init.h"', f'#include "{init_hdr}"')
           w_main = w_main.replace('TitleApp("wolverine", kPPCImageConfig)', 'TitleApp("fc3", kPPCImageConfig)')
           w_main = w_main.replace("X-Men Origins: Wolverine", "Far Cry 3")
+          w_main = w_main.replace(
+              'const char* choice = std::getenv("WOLVERINE_GPU");',
+              'const char* choice = std::getenv("FC3_GPU");\n  if (!choice || !*choice) choice = std::getenv("WOLVERINE_GPU");'
+          )
 
           extra_inc = "\n".join([
               "#import <Foundation/Foundation.h>",
@@ -3119,26 +3123,30 @@ jobs:
                     }}
                     NSString* defCfg =
                         @"# FC3_CFG_{cfg_sig}\\n"
-                         "# Far Cry 3 iOS A19 V30 (XeniOS HEAD + encode_thread + zero-wipe cache + live FC3_READWATCH_FIX + TU5 update:)\\n"
+                         "# Far Cry 3 iOS A19 V31 (SPIR-V NaN-Guard + XeniOS 2.4.8 freeze-free + scribble 205 + FC3_GPU)\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
                          "FC3_SCRIBBLE_HEAP=1\\n"
-                         "FC3_SCRIBBLE_VALUE=255\\n"
+                         "# 205 (0xCD) = конечный float32 (не NaN); 255 (0xFF) = IEEE-754 NaN\\n"
+                         "FC3_SCRIBBLE_VALUE=205\\n"
                          "FC3_APU_DRIVER=remoteio\\n"
+                         "# FC3_GPU=metal (или vulkan для теста через MoltenVK)\\n"
+                         "FC3_GPU=metal\\n"
                          "FC3_LOCK_60HZ=1\\n"
                          "FC3_LATE_DRAWABLE=1\\n"
                          "FC3_UNLOCK_FPS=1\\n"
                          "FC3_TARGET_FPS={def_fps}\\n"
                          "FC3_FP16_PS={def_fp16}\\n"
+                         "# 1 = санитайзер NaN/Inf на всех цветовых выходах PS (убирает чёрные 32x32 квадраты в блуме/SSAO)\\n"
+                         "FC3_NAN_GUARD=1\\n"
                          "FC3_QOS_BOOST=0\\n"
                          "FC3_GPUWAIT_YIELD=1\\n"
                          "FC3_IGNORE_NULL_CALL=1\\n"
                          "FC3_FAULT_SHIELD=1\\n"
                          "FC3_CLEAR_SHADER_CACHE=0\\n"
-                         "# 0 = быстрый путь (30 FPS без простоев GPU); 1 = строгий sync ResolveReadWatch (если вернутся 8x8 кубики)\\n"
                          "FC3_READWATCH_FIX=0\\n"
-                         "# 0 = без мерцания/шахматки на листве, 1 = стоковый Xenos\\n"
+                         "# 0 = без шахматки на листве, 1 = стоковый Xenos\\n"
                          "FC3_A2M_DITHER=0\\n"
                          "FC3_DEPTH_BIAS_SCALE=4.0\\n"
                          "FC3_DEPTH_BIAS_ADD=0.0\\n"
@@ -3147,17 +3155,23 @@ jobs:
                          "FC3_DEPTH_BIAS_SIGN=1.0\\n"
                          "--async_shader_compilation=true\\n"
                          "--store_shaders=true\\n"
-                         "--metal_bake_fetch_state=false\\n"
+                         "--metal_encode_thread=false\\n"
+                         "--metal_bake_fetch_state=true\\n"
                          "--metal_pipeline_creation_threads=4\\n"
                          "--metal_compile_thread_qos=default\\n"
                          "--metal_presenter_force_10bpc=false\\n"
+                         "--metal_presenter_hdr=false\\n"
                          "--anisotropic_override=-1\\n"
-                         "--occlusion_query=strict\\n"
+                         "--occlusion_query=fake\\n"
                          "--submit_on_primary_buffer_end=false\\n"
                          "--depth_float24_convert_in_pixel_shader=false\\n"
                          "--execute_unclipped_draw_vs_on_cpu=true\\n"
                          "--readback_resolve=true\\n"
                          "--gpu_allow_invalid_upload_range=true\\n"
+                         "--metal_finite_multiply=false\\n"
+                         "--metal_finite_multiply_general_fallback=false\\n"
+                         "--metal_stand_in_exact_depth_stencil=false\\n"
+                         "--metal_stand_in_skip_depth_stencil_draws=false\\n"
                          "# Раскомментируй на 10 сек, чтобы увидеть точную разбивку простоев GPU в логе:\\n"
                          "# --metal_log_frame_gpu_waits=true\\n";
                     [defCfg writeToFile:envPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
@@ -3207,13 +3221,13 @@ jobs:
                   NSString* logsDirSc = [docDir stringByAppendingPathComponent:@"logs"];
                   [fm createDirectoryAtPath:logsDirSc withIntermediateDirectories:YES attributes:nil error:nil];
                   const char* scFp16 = getenv("FC3_FP16_PS") ?: "0";
+                  const char* scNan = getenv("FC3_NAN_GUARD") ?: "1";
                   const char* clearEnv = getenv("FC3_CLEAR_SHADER_CACHE");
                   const bool forceClear = (clearEnv && clearEnv[0] == '1');
                   const char* mFlagsEnv = getenv("FC3_METAL_FLAGS") ?: "";
                   const int d24Ps = strstr(mFlagsEnv, "--depth_float24_convert_in_pixel_shader=true") ? 1 : 0;
-                  // V28: НЕ сносим .metallib при смене рантайм-флагов (occlusion_query, submit_on_primary_buffer_end, readwatch, a2m, sample_pos)!
-                  // Чистим только при смене реального байткода шейдеров (FP16, depth24-in-PS, смена драйвера) или FC3_CLEAR_SHADER_CACHE=1.
-                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;d24ps=%d;drv=v16", scFp16, d24Ps];
+                  // V31: НЕ сносим .metallib при смене рантайм-флагов — чистим только при смене байткода (FP16, NaN-Guard, d24ps, drv=v17) или FC3_CLEAR_SHADER_CACHE=1.
+                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;nan=%s;d24ps=%d;drv=v17", scFp16, scNan, d24Ps];
                   NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
                   NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
                   if (forceClear || (scPrev && ![scPrev isEqualToString:scSig])) {{
@@ -5026,7 +5040,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v16-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v17-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -5424,25 +5438,32 @@ jobs:
           # FC3 A2M: Xenos alpha-to-mask с разными смещениями на 2x2 квад даёт шахматный дизер.
           # На консоли его сглаживал вывод, на iOS-720p он виден как «шахматка». FC3_A2M_DITHER=0 -> ровные смещения.
           mcp_a2m = "deps/XeniOS/src/xenia/gpu/metal/metal_command_processor.cc"
-          a2m_old = "consts.alpha_to_mask = (rb_colorcontrol.value >> 24) | (1 << 8);"
           if os.path.isfile(mcp_a2m):
               a2m_txt = open(mcp_a2m, encoding="utf-8", errors="replace").read()
-              if a2m_old in a2m_txt and "FC3_A2M_DITHER" not in a2m_txt:
-                  a2m_new = (
-                      "static const bool fc3_a2m_dither = [] {\n"
-                      "      const char* e = std::getenv(\"FC3_A2M_DITHER\");\n"
-                      "      return e && e[0] == '1';\n"
-                      "    }();\n"
-                      "    consts.alpha_to_mask =\n"
-                      "        (fc3_a2m_dither ? (rb_colorcontrol.value >> 24) : 0xAAu) | (1 << 8);"
+              if "FC3_A2M_DITHER" not in a2m_txt:
+                  pat_a2m = re.compile(
+                      r'\((\s*rb_colorcontrol\.value\s*>>\s*24\s*)\)'
                   )
-                  a2m_txt = "#include <cstdlib>\n" + a2m_txt.replace(a2m_old, a2m_new, 1)
-                  with open(mcp_a2m, "w", encoding="utf-8") as f:
-                      f.write(a2m_txt)
-                  opt_lines.append("[PATCH-A2M] alpha_to_mask dither toggle (FC3_A2M_DITHER, default 0 = uniform offsets)\n")
-              elif "FC3_A2M_DITHER" not in a2m_txt:
-                  opt_lines.append("[WARN-A2M] alpha_to_mask site not found — checkerboard toggle inactive on this XeniOS rev\n")
-                  print("::warning title=A2M patch inactive::alpha_to_mask site not found in metal_command_processor.cc")
+                  # Restrict replacement to expressions that also mention alpha_to_mask nearby
+                  a2m_patched = False
+                  for m_a2m in pat_a2m.finditer(a2m_txt):
+                      win = a2m_txt[max(0, m_a2m.start() - 180):min(len(a2m_txt), m_a2m.end() + 180)]
+                      if "alpha_to_mask" in win:
+                          repl_expr = (
+                              "(([]() { static const bool _d = []() { const char* _e = std::getenv(\"FC3_A2M_DITHER\"); "
+                              "return _e && _e[0] == '1'; }(); return _d; }()) ? (rb_colorcontrol.value >> 24) : 0xAAu)"
+                          )
+                          a2m_txt = "#include <cstdlib>\n" + a2m_txt[:m_a2m.start()] + repl_expr + a2m_txt[m_a2m.end():]
+                          with open(mcp_a2m, "w", encoding="utf-8") as f:
+                              f.write(a2m_txt)
+                          a2m_patched = True
+                          opt_lines.append("[PATCH-A2M] alpha_to_mask dither toggle (FC3_A2M_DITHER, default 0 = uniform 0xAA offsets)\n")
+                          break
+                  if not a2m_patched:
+                      # Also check bitfield form (alpha_to_mask_offset0..3) or dump context into opt_audit.log
+                      a2m_ctx = [f"L{li}: {ln.strip()}" for li, ln in enumerate(a2m_txt.splitlines(), 1) if "alpha_to_mask" in ln]
+                      opt_lines.append("[WARN-A2M] alpha_to_mask site not matched — context:\n  " + "\n  ".join(a2m_ctx[:12]) + "\n")
+                      print("::warning title=A2M patch inactive::alpha_to_mask site not matched in metal_command_processor.cc")
 
           # FC3 RESOLVE-READ-WATCH LIVE TOGGLE (FC3_READWATCH_FIX=0/1 in fc3_env.txt, cached once, zero overhead):
           # 0 = fast V26 behavior (no forced GPU stall on every resolve -> 30 FPS)
@@ -5638,12 +5659,245 @@ jobs:
                       '    }\n'
                       '  }'
                   )
+                  nan_helper = (
+                      '\n#include <initializer_list>\n'
+                      '#include <unordered_map>\n\n'
+                      'namespace {\n'
+                      'bool Fc3NanGuardEnabled() noexcept {\n'
+                      '  static const bool enabled = []() {\n'
+                      '    const char* e = std::getenv("FC3_NAN_GUARD");\n'
+                      '    if (!e || !*e) return true;\n'
+                      '    return e[0] != \'0\';\n'
+                      '  }();\n'
+                      '  return enabled;\n'
+                      '}\n\n'
+                      'bool InjectFc3PixelNanGuardSpirv(const uint32_t* words, size_t word_count,\n'
+                      '                                 std::vector<uint32_t>& out,\n'
+                      '                                 uint32_t& guarded_stores) {\n'
+                      '  guarded_stores = 0;\n'
+                      '  if (!words || word_count < 6 || words[0] != 0x07230203u) return false;\n'
+                      '  uint32_t next_id = words[3];\n'
+                      '  if (next_id == 0 || next_id > (1u << 22)) return false;\n'
+                      '  uint32_t type_bool = 0, type_u32 = 0, type_f32 = 0;\n'
+                      '  uint32_t vec_bool[5] = {0, 0, 0, 0, 0};\n'
+                      '  uint32_t vec_u32[5] = {0, 0, 0, 0, 0};\n'
+                      '  uint32_t vec_f32[5] = {0, 0, 0, 0, 0};\n'
+                      '  std::unordered_set<uint32_t> builtin_ids;\n'
+                      '  std::unordered_map<uint32_t, uint32_t> ptr_out_elem_type;\n'
+                      '  std::unordered_map<uint32_t, uint32_t> out_ptr_width;\n'
+                      '  std::unordered_set<uint32_t> out_any_ptrs;\n'
+                      '  size_t first_func_pos = word_count;\n'
+                      '  size_t pos = 5;\n'
+                      '  while (pos < word_count) {\n'
+                      '    const uint32_t inst = words[pos];\n'
+                      '    const uint32_t wc = inst >> 16;\n'
+                      '    const uint32_t op = inst & 0xFFFFu;\n'
+                      '    if (wc == 0 || pos + wc > word_count) return false;\n'
+                      '    if (op == 54 && first_func_pos == word_count) first_func_pos = pos;\n'
+                      '    if (op == 71 && wc >= 3) {\n'
+                      '      if (words[pos + 2] == 11u) builtin_ids.insert(words[pos + 1]);\n'
+                      '    } else if (op == 20 && wc >= 2) {\n'
+                      '      type_bool = words[pos + 1];\n'
+                      '    } else if (op == 21 && wc >= 4) {\n'
+                      '      if (words[pos + 2] == 32u && words[pos + 3] == 0u) type_u32 = words[pos + 1];\n'
+                      '    } else if (op == 22 && wc >= 3) {\n'
+                      '      if (words[pos + 2] == 32u) type_f32 = words[pos + 1];\n'
+                      '    } else if (op == 23 && wc >= 4) {\n'
+                      '      const uint32_t rid = words[pos + 1], ct = words[pos + 2], cc = words[pos + 3];\n'
+                      '      if (cc >= 2u && cc <= 4u) {\n'
+                      '        if (ct == type_bool && type_bool != 0u) vec_bool[cc] = rid;\n'
+                      '        if (ct == type_u32 && type_u32 != 0u) vec_u32[cc] = rid;\n'
+                      '        if (ct == type_f32 && type_f32 != 0u) vec_f32[cc] = rid;\n'
+                      '      }\n'
+                      '    } else if (op == 32 && wc >= 4) {\n'
+                      '      if (words[pos + 2] == 3u) ptr_out_elem_type[words[pos + 1]] = words[pos + 3];\n'
+                      '    } else if (op == 59 && wc >= 4) {\n'
+                      '      if (words[pos + 3] == 3u) {\n'
+                      '        const uint32_t var_id = words[pos + 2];\n'
+                      '        if (!builtin_ids.count(var_id)) {\n'
+                      '          out_any_ptrs.insert(var_id);\n'
+                      '          auto it = ptr_out_elem_type.find(words[pos + 1]);\n'
+                      '          if (it != ptr_out_elem_type.end()) {\n'
+                      '            const uint32_t pt = it->second;\n'
+                      '            if (pt == type_f32 && type_f32 != 0u) {\n'
+                      '              out_ptr_width[var_id] = 1u;\n'
+                      '            } else {\n'
+                      '              for (uint32_t cc = 2u; cc <= 4u; ++cc) {\n'
+                      '                if (pt == vec_f32[cc] && vec_f32[cc] != 0u) { out_ptr_width[var_id] = cc; break; }\n'
+                      '              }\n'
+                      '            }\n'
+                      '          }\n'
+                      '        }\n'
+                      '      }\n'
+                      '    }\n'
+                      '    pos += wc;\n'
+                      '  }\n'
+                      '  if (first_func_pos == word_count || type_f32 == 0u || out_any_ptrs.empty()) return false;\n'
+                      '  bool need_width[5] = {false, false, false, false, false};\n'
+                      '  uint32_t store_count = 0;\n'
+                      '  pos = first_func_pos;\n'
+                      '  while (pos < word_count) {\n'
+                      '    const uint32_t inst = words[pos];\n'
+                      '    const uint32_t wc = inst >> 16;\n'
+                      '    const uint32_t op = inst & 0xFFFFu;\n'
+                      '    if (wc == 0 || pos + wc > word_count) return false;\n'
+                      '    if ((op == 65 || op == 66) && wc >= 4) {\n'
+                      '      const uint32_t base = words[pos + 3];\n'
+                      '      if (out_any_ptrs.count(base)) {\n'
+                      '        const uint32_t rid = words[pos + 2];\n'
+                      '        out_any_ptrs.insert(rid);\n'
+                      '        auto it = ptr_out_elem_type.find(words[pos + 1]);\n'
+                      '        if (it != ptr_out_elem_type.end()) {\n'
+                      '          const uint32_t pt = it->second;\n'
+                      '          if (pt == type_f32) {\n'
+                      '            out_ptr_width[rid] = 1u;\n'
+                      '          } else {\n'
+                      '            for (uint32_t cc = 2u; cc <= 4u; ++cc) {\n'
+                      '              if (pt == vec_f32[cc] && vec_f32[cc] != 0u) { out_ptr_width[rid] = cc; break; }\n'
+                      '            }\n'
+                      '          }\n'
+                      '        }\n'
+                      '      }\n'
+                      '    } else if (op == 62 && wc >= 3) {\n'
+                      '      auto it = out_ptr_width.find(words[pos + 1]);\n'
+                      '      if (it != out_ptr_width.end()) { need_width[it->second] = true; ++store_count; }\n'
+                      '    }\n'
+                      '    pos += wc;\n'
+                      '  }\n'
+                      '  if (store_count == 0u) return false;\n'
+                      '  std::vector<uint32_t> decls;\n'
+                      '  decls.reserve(64);\n'
+                      '  auto emit_op = [](std::vector<uint32_t>& dst, uint16_t op, std::initializer_list<uint32_t> ops) {\n'
+                      '    dst.push_back((static_cast<uint32_t>(ops.size() + 1u) << 16) | static_cast<uint32_t>(op));\n'
+                      '    for (uint32_t w : ops) dst.push_back(w);\n'
+                      '  };\n'
+                      '  if (type_bool == 0u) { type_bool = next_id++; emit_op(decls, 20u, {type_bool}); }\n'
+                      '  if (type_u32 == 0u) { type_u32 = next_id++; emit_op(decls, 21u, {type_u32, 32u, 0u}); }\n'
+                      '  uint32_t f_ty[5] = {0, type_f32, vec_f32[2], vec_f32[3], vec_f32[4]};\n'
+                      '  uint32_t u_ty[5] = {0, type_u32, vec_u32[2], vec_u32[3], vec_u32[4]};\n'
+                      '  uint32_t b_ty[5] = {0, type_bool, vec_bool[2], vec_bool[3], vec_bool[4]};\n'
+                      '  for (uint32_t cc = 2u; cc <= 4u; ++cc) {\n'
+                      '    if (!need_width[cc]) continue;\n'
+                      '    if (u_ty[cc] == 0u) { u_ty[cc] = next_id++; emit_op(decls, 23u, {u_ty[cc], type_u32, cc}); }\n'
+                      '    if (b_ty[cc] == 0u) { b_ty[cc] = next_id++; emit_op(decls, 23u, {b_ty[cc], type_bool, cc}); }\n'
+                      '  }\n'
+                      '  const uint32_t c_u32_mask = next_id++;\n'
+                      '  emit_op(decls, 43u, {type_u32, c_u32_mask, 0x7F800000u});\n'
+                      '  const uint32_t c_u32_zero = next_id++;\n'
+                      '  emit_op(decls, 43u, {type_u32, c_u32_zero, 0u});\n'
+                      '  uint32_t c_mask[5] = {0, c_u32_mask, 0, 0, 0};\n'
+                      '  uint32_t c_zero[5] = {0, c_u32_zero, 0, 0, 0};\n'
+                      '  for (uint32_t cc = 2u; cc <= 4u; ++cc) {\n'
+                      '    if (!need_width[cc]) continue;\n'
+                      '    c_mask[cc] = next_id++;\n'
+                      '    decls.push_back(((3u + cc) << 16) | 44u);\n'
+                      '    decls.push_back(u_ty[cc]); decls.push_back(c_mask[cc]);\n'
+                      '    for (uint32_t k = 0; k < cc; ++k) decls.push_back(c_u32_mask);\n'
+                      '    c_zero[cc] = next_id++;\n'
+                      '    decls.push_back(((3u + cc) << 16) | 44u);\n'
+                      '    decls.push_back(u_ty[cc]); decls.push_back(c_zero[cc]);\n'
+                      '    for (uint32_t k = 0; k < cc; ++k) decls.push_back(c_u32_zero);\n'
+                      '  }\n'
+                      '  out.clear();\n'
+                      '  out.reserve(word_count + decls.size() + store_count * 24u);\n'
+                      '  out.insert(out.end(), words, words + first_func_pos);\n'
+                      '  out.insert(out.end(), decls.begin(), decls.end());\n'
+                      '  pos = first_func_pos;\n'
+                      '  while (pos < word_count) {\n'
+                      '    const uint32_t inst = words[pos];\n'
+                      '    const uint32_t wc = inst >> 16;\n'
+                      '    const uint32_t op = inst & 0xFFFFu;\n'
+                      '    if (op == 62 && wc >= 3) {\n'
+                      '      auto it = out_ptr_width.find(words[pos + 1]);\n'
+                      '      if (it != out_ptr_width.end()) {\n'
+                      '        const uint32_t w = it->second;\n'
+                      '        const uint32_t obj = words[pos + 2];\n'
+                      '        const uint32_t u_val = next_id++, u_exp = next_id++, b_fin = next_id++, u_cln = next_id++, f_cln = next_id++;\n'
+                      '        emit_op(out, 124u, {u_ty[w], u_val, obj});\n'
+                      '        emit_op(out, 199u, {u_ty[w], u_exp, u_val, c_mask[w]});\n'
+                      '        emit_op(out, 171u, {b_ty[w], b_fin, u_exp, c_mask[w]});\n'
+                      '        emit_op(out, 169u, {u_ty[w], u_cln, b_fin, u_val, c_zero[w]});\n'
+                      '        emit_op(out, 124u, {f_ty[w], f_cln, u_cln});\n'
+                      '        out.push_back(inst);\n'
+                      '        out.push_back(words[pos + 1]);\n'
+                      '        out.push_back(f_cln);\n'
+                      '        for (uint32_t k = 3u; k < wc; ++k) out.push_back(words[pos + k]);\n'
+                      '        ++guarded_stores;\n'
+                      '        pos += wc;\n'
+                      '        continue;\n'
+                      '      }\n'
+                      '    }\n'
+                      '    out.insert(out.end(), words + pos, words + pos + wc);\n'
+                      '    pos += wc;\n'
+                      '  }\n'
+                      '  out[3] = next_id;\n'
+                      '  return guarded_stores > 0u;\n'
+                      '}\n'
+                      '}  // namespace\n'
+                  )
+                  replacement_call = (
+                      '  const uint32_t* spv_words = reinterpret_cast<const uint32_t*>(spirv.data());\n'
+                      '  const size_t spv_count = spirv.size() / sizeof(uint32_t);\n'
+                      '  std::vector<uint32_t> fp16_spv;\n'
+                      '  std::vector<uint32_t> nan_spv;\n'
+                      '  uint32_t fp16_ops = 0;\n'
+                      '  uint32_t nan_stores = 0;\n'
+                      '  bool used_fp16 = false;\n'
+                      '  bool used_nan = false;\n'
+                      '  const uint32_t* active_words = spv_words;\n'
+                      '  size_t active_count = spv_count;\n'
+                      '  if (shader().type() == xenos::ShaderType::kPixel && !IsTessellationDomain()) {\n'
+                      '    if (Fc3Fp16PsEnabled() &&\n'
+                      '        InjectFc3PixelFp16Spirv(active_words, active_count, fp16_spv, fp16_ops)) {\n'
+                      '      used_fp16 = true;\n'
+                      '      active_words = fp16_spv.data();\n'
+                      '      active_count = fp16_spv.size();\n'
+                      '    }\n'
+                      '    if (Fc3NanGuardEnabled() &&\n'
+                      '        InjectFc3PixelNanGuardSpirv(active_words, active_count, nan_spv, nan_stores)) {\n'
+                      '      used_nan = true;\n'
+                      '      active_words = nan_spv.data();\n'
+                      '      active_count = nan_spv.size();\n'
+                      '    }\n'
+                      '  }\n'
+                      '  spirv2air::Result result = spirv2air::translate(active_words, active_count, options);\n'
+                      '  if ((used_fp16 || used_nan) && !result.ok()) {\n'
+                      '    static std::atomic<uint32_t> s_mod_fail{0};\n'
+                      '    if (s_mod_fail.fetch_add(1, std::memory_order_relaxed) < 8u) {\n'
+                      '      XELOGW("FC3 SPIR-V pass fallback (fp16={}, nan={}) -> using unmodified SPIR-V", used_fp16, used_nan);\n'
+                      '    }\n'
+                      '    used_fp16 = false;\n'
+                      '    used_nan = false;\n'
+                      '    result = spirv2air::translate(spv_words, spv_count, options);\n'
+                      '  } else {\n'
+                      '    if (used_fp16) {\n'
+                      '      static std::atomic<uint32_t> s_fp16_ok{0};\n'
+                      '      static std::atomic<uint64_t> s_fp16_ops_total{0};\n'
+                      '      const uint32_t n = s_fp16_ok.fetch_add(1, std::memory_order_relaxed) + 1;\n'
+                      '      [[maybe_unused]] const uint64_t ops_sum =\n'
+                      '          s_fp16_ops_total.fetch_add(fp16_ops, std::memory_order_relaxed) + fp16_ops;\n'
+                      '      if (n == 1 || (n % 50) == 0) {\n'
+                      '        XELOGI("FC3 A19 FP16: {} pixel shaders accelerated ({} SSA ops in half)", n, ops_sum);\n'
+                      '      }\n'
+                      '    }\n'
+                      '    if (used_nan) {\n'
+                      '      static std::atomic<uint32_t> s_nan_ok{0};\n'
+                      '      static std::atomic<uint64_t> s_nan_stores_total{0};\n'
+                      '      const uint32_t n = s_nan_ok.fetch_add(1, std::memory_order_relaxed) + 1;\n'
+                      '      [[maybe_unused]] const uint64_t st_sum =\n'
+                      '          s_nan_stores_total.fetch_add(nan_stores, std::memory_order_relaxed) + nan_stores;\n'
+                      '      if (n == 1 || (n % 50) == 0) {\n'
+                      '        XELOGI("FC3 A19 NaN-Guard: {} pixel shaders protected ({} Output OpStores guarded)", n, st_sum);\n'
+                      '      }\n'
+                      '    }\n'
+                      '  }'
+                  )
                   assert '#include "spirv2air.h"' in ms_txt
-                  ms_new = ms_txt.replace('#include "spirv2air.h"', '#include "spirv2air.h"' + fp16_helper, 1)
+                  ms_new = ms_txt.replace('#include "spirv2air.h"', '#include "spirv2air.h"' + fp16_helper + nan_helper, 1)
                   ms_new = ms_new.replace(target_call, replacement_call, 1)
                   with open(ms_path, "w", encoding="utf-8") as f:
                       f.write(ms_new)
-                  opt_lines.append("[PATCH-FP16] Injected SPIR-V RelaxedPrecision SSA pass into metal_shader.cc\n")
+                  opt_lines.append("[PATCH-FP16+NAN] Injected SPIR-V RelaxedPrecision + Pixel Output NaN/Inf Sanitizer into metal_shader.cc\n")
 
           # 1-Pass 5-Tap half3 CAS в guest_output_bilinear — только при cas_sharpen=on (давал ореолы/шимер)
           ui_shader_dir = "deps/XeniOS/src/xenia/ui/shaders"
@@ -6169,7 +6423,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v16-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v17-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -6476,7 +6730,7 @@ jobs:
 
           (
             cd dist
-            zip -1 -r -y -q "FarCry3-iOS-A19-v30-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
+            zip -1 -r -y -q "FarCry3-iOS-A19-v31-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 

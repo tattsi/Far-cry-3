@@ -1,4 +1,4 @@
-# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v17 + FC3_CFG_V31: proven 30 FPS Metal base + SPIR-V NaN-Guard + RTT 128MB black-arms fix + resilient A2M + FC3_GPU)
+# Far Cry 3 iOS A19 Workflow (lc-v14 + Metal v18 + FC3_CFG_V32: verified NaN/Inf/Neg SPIR-V Guard with faults.log telemetry + shader_libraries.bin clean + scribble 205 + RTT 128MB)
 name: Far Cry 3 iOS Standalone — A19 ULTRA-MAX Pack (ReXGlue + XeniOS Metal)
 
 on:
@@ -739,7 +739,7 @@ jobs:
           metal_profile = "ultra"  # профиль safe удалён — всегда ultra
           def_fp16 = "1" if os.environ.get("FP16_PS", "0") == "1" else "0"
           # Подпись сборки: при её смене fc3_env.txt перегенерируется (старый уходит в fc3_env.bak.txt)
-          cfg_sig = f"V31-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
+          cfg_sig = f"V32-{res_preset}-{def_fps}fps-fp16{def_fp16}-cas{os.environ.get('CAS_SHARPEN', 'off')}"
           if res_preset == "640x480":
               def_res_w, def_res_h, def_res_hidef = "640", "480", "0"
           elif res_preset == "1280x720":
@@ -3123,12 +3123,13 @@ jobs:
                     }}
                     NSString* defCfg =
                         @"# FC3_CFG_{cfg_sig}\\n"
-                         "# Far Cry 3 iOS A19 V31 (proven 30 FPS Metal base + SPIR-V NaN-Guard + RTT 128MB black-arms fix + A2M + FC3_GPU)\\n"
+                         "# Far Cry 3 iOS A19 V32 (verified NaN/Neg Guard + faults.log telemetry + scribble 205 + RTT 128MB)\\n"
                          "FC3_RES_WIDTH={def_res_w}\\n"
                          "FC3_RES_HEIGHT={def_res_h}\\n"
                          "FC3_RES_HIDEF={def_res_hidef}\\n"
                          "FC3_SCRIBBLE_HEAP=1\\n"
-                         "FC3_SCRIBBLE_VALUE=255\\n"
+                         "# 205 (0xCD) = конечный float32 (не NaN); 255 (0xFF) = IEEE-754 NaN\\n"
+                         "FC3_SCRIBBLE_VALUE=205\\n"
                          "FC3_APU_DRIVER=remoteio\\n"
                          "# FC3_GPU=metal (или vulkan для теста через MoltenVK)\\n"
                          "FC3_GPU=metal\\n"
@@ -3137,7 +3138,7 @@ jobs:
                          "FC3_UNLOCK_FPS=1\\n"
                          "FC3_TARGET_FPS={def_fps}\\n"
                          "FC3_FP16_PS={def_fp16}\\n"
-                         "# 1 = санитайзер NaN/Inf на всех цветовых выходах PS (убирает чёрные квадраты в блуме/освещении)\\n"
+                         "# 1 = режет NaN/Inf на выходах PS; 2 = дополнительно режет <0.0 (как беззнаковый 7e3 на Xbox 360)\\n"
                          "FC3_NAN_GUARD=1\\n"
                          "FC3_QOS_BOOST=0\\n"
                          "FC3_GPUWAIT_YIELD=1\\n"
@@ -3218,8 +3219,8 @@ jobs:
                   const bool forceClear = (clearEnv && clearEnv[0] == '1');
                   const char* mFlagsEnv = getenv("FC3_METAL_FLAGS") ?: "";
                   const int d24Ps = strstr(mFlagsEnv, "--depth_float24_convert_in_pixel_shader=true") ? 1 : 0;
-                  // V31: НЕ сносим .metallib при смене рантайм-флагов — чистим только при смене байткода (FP16, NaN-Guard, d24ps, drv=v17) или FC3_CLEAR_SHADER_CACHE=1.
-                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;nan=%s;d24ps=%d;drv=v17", scFp16, scNan, d24Ps];
+                  // V32: чистим .metallib/.xsc/shader_libraries.bin/pipeline_archive при смене байткода (FP16, NaN-Guard, d24ps, drv=v18) или FC3_CLEAR_SHADER_CACHE=1 (.xsh/.xpso сохраняются!).
+                  NSString* scSig = [NSString stringWithFormat:@"fp16=%s;nan=%s;d24ps=%d;drv=v18", scFp16, scNan, d24Ps];
                   NSString* scFile = [logsDirSc stringByAppendingPathComponent:@"fc3_shader_cfg.txt"];
                   NSString* scPrev = [NSString stringWithContentsOfFile:scFile encoding:NSUTF8StringEncoding error:nil];
                   if (forceClear || (scPrev && ![scPrev isEqualToString:scSig])) {{
@@ -3235,7 +3236,7 @@ jobs:
                           continue;
                         }}
                         NSString* low = relP.lowercaseString;
-                        const bool isBin = [low hasSuffix:@".metallib"] || [low hasSuffix:@".xsc"];
+                        const bool isBin = [low hasSuffix:@".metallib"] || [low hasSuffix:@".xsc"] || [low hasSuffix:@"shader_libraries.bin"] || [low containsString:@"pipeline_archive"];
                         const bool isStore = [low hasSuffix:@".xsh"] || [low hasSuffix:@".xpso"];
                         if (isBin || (forceClear && isStore)) {{
                           [fm removeItemAtPath:[rootScan stringByAppendingPathComponent:relP] error:nil];
@@ -5032,7 +5033,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v17-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v18-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Verify cached Metal driver ABI compatibility (LiveContainer)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -5504,22 +5505,44 @@ jobs:
                       opt_lines.append("[WARN-READWATCH] ResolveReadWatch sites not found in metal_command_processor.cc!\n")
                       print("::warning title=ReadWatch patch inactive::ResolveReadWatch sites not found in metal_command_processor.cc")
 
-          # SPIR-V FP16 (RelaxedPrecision) SSA-Graph Injector в metal_shader.cc (живой тумблер FC3_FP16_PS)
+          # SPIR-V FP16 + Verified Pixel Output NaN/Inf/Neg Sanitizer в metal_shader.cc (живые тумблеры FC3_FP16_PS и FC3_NAN_GUARD=0/1/2)
           ms_path = "deps/XeniOS/src/xenia/gpu/metal/metal_shader.cc"
           if os.path.isfile(ms_path):
               ms_txt = open(ms_path, encoding="utf-8", errors="replace").read()
-              target_call = (
-                  "  spirv2air::Result result =\n"
-                  "      spirv2air::translate(reinterpret_cast<const uint32_t*>(spirv.data()),\n"
-                  "                           spirv.size() / sizeof(uint32_t), options);"
+              pat_trans = re.compile(
+                  r'([ \t]*spirv2air::Result\s+(\w+)\s*=\s*spirv2air::translate\s*\(\s*'
+                  r'([^,]+?)\s*,\s*([^,]+?)\s*,\s*([^)]+?)\s*\)\s*;)',
+                  flags=re.S
               )
-              if target_call in ms_txt and "InjectFc3PixelFp16Spirv" not in ms_txt:
+              m_tr = pat_trans.search(ms_txt)
+              if not m_tr:
+                  tr_ctx = [f"L{li}: {ln}" for li, ln in enumerate(ms_txt.splitlines(), 1) if "spirv2air" in ln or "translate(" in ln]
+                  opt_lines.append("[ERR-NAN] Could not match spirv2air::translate in metal_shader.cc:\n  " + "\n  ".join(tr_ctx[:20]) + "\n")
+                  with open("build_logs/opt_audit.log", "a", encoding="utf-8") as f:
+                      f.write("".join(opt_lines))
+                  raise RuntimeError("FATAL: spirv2air::translate call not matched in metal_shader.cc!")
+              if "InjectFc3PixelFp16Spirv" not in ms_txt:
+                  res_var = m_tr.group(2).strip()
+                  arg_ptr = m_tr.group(3).strip()
+                  arg_cnt = m_tr.group(4).strip()
+                  arg_opt = m_tr.group(5).strip()
                   def_fp16_cpp = "true" if os.environ.get("FP16_PS", "0") == "1" else "false"
                   fp16_helper = (
                       '\n#include <atomic>\n'
+                      '#include <cstdio>\n'
                       '#include <cstdlib>\n'
+                      '#include <initializer_list>\n'
+                      '#include <unordered_map>\n'
                       '#include <unordered_set>\n\n'
                       'namespace {\n'
+                      'void Fc3ShaderLogFaults(const char* line) noexcept {\n'
+                      '  if (const char* fp = std::getenv("FC3_FAULTS_LOG_PATH"); fp && *fp) {\n'
+                      '    if (FILE* f = std::fopen(fp, "a")) {\n'
+                      '      std::fprintf(f, "%s\\n", line);\n'
+                      '      std::fclose(f);\n'
+                      '    }\n'
+                      '  }\n'
+                      '}\n\n'
                       'bool Fc3Fp16PsEnabled() noexcept {\n'
                       '  static const bool enabled = []() {\n'
                       '    const char* e = std::getenv("FC3_FP16_PS");\n'
@@ -5527,6 +5550,16 @@ jobs:
                       '    return e[0] != \'0\';\n'
                       '  }();\n'
                       '  return enabled;\n'
+                      '}\n\n'
+                      'int Fc3NanGuardMode() noexcept {\n'
+                      '  static const int mode = []() {\n'
+                      '    const char* e = std::getenv("FC3_NAN_GUARD");\n'
+                      '    if (!e || !*e) return 1;\n'
+                      '    if (e[0] == \'0\') return 0;\n'
+                      '    if (e[0] == \'2\') return 2;\n'
+                      '    return 1;\n'
+                      '  }();\n'
+                      '  return mode;\n'
                       '}\n\n'
                       'bool InjectFc3PixelFp16Spirv(const uint32_t* words, size_t word_count,\n'
                       '                             std::vector<uint32_t>& out,\n'
@@ -5622,54 +5655,13 @@ jobs:
                       '  out.insert(out.end(), words + insert_pos, words + word_count);\n'
                       '  decorated_count = static_cast<uint32_t>(candidate_ids.size());\n'
                       '  return true;\n'
-                      '}\n'
-                      '}  // namespace\n'
-                  )
-                  replacement_call = (
-                      '  const uint32_t* spv_words = reinterpret_cast<const uint32_t*>(spirv.data());\n'
-                      '  const size_t spv_count = spirv.size() / sizeof(uint32_t);\n'
-                      '  std::vector<uint32_t> fp16_spv;\n'
-                      '  uint32_t fp16_ops = 0;\n'
-                      '  bool used_fp16 = false;\n'
-                      '  if (shader().type() == xenos::ShaderType::kPixel && !IsTessellationDomain() &&\n'
-                      '      Fc3Fp16PsEnabled() &&\n'
-                      '      InjectFc3PixelFp16Spirv(spv_words, spv_count, fp16_spv, fp16_ops)) {\n'
-                      '    used_fp16 = true;\n'
-                      '  }\n'
-                      '  spirv2air::Result result =\n'
-                      '      used_fp16 ? spirv2air::translate(fp16_spv.data(), fp16_spv.size(), options)\n'
-                      '                : spirv2air::translate(spv_words, spv_count, options);\n'
-                      '  if (used_fp16 && !result.ok()) {\n'
-                      '    used_fp16 = false;\n'
-                      '    result = spirv2air::translate(spv_words, spv_count, options);\n'
-                      '  } else if (used_fp16) {\n'
-                      '    static std::atomic<uint32_t> s_fp16_ok{0};\n'
-                      '    static std::atomic<uint64_t> s_fp16_ops_total{0};\n'
-                      '    const uint32_t n = s_fp16_ok.fetch_add(1, std::memory_order_relaxed) + 1;\n'
-                      '    [[maybe_unused]] const uint64_t ops_sum =\n'
-                      '        s_fp16_ops_total.fetch_add(fp16_ops, std::memory_order_relaxed) + fp16_ops;\n'
-                      '    if (n == 1 || (n % 50) == 0) {\n'
-                      '      XELOGI("FC3 A19 FP16: {} pixel shaders accelerated ({} SSA ops in half)", n, ops_sum);\n'
-                      '    }\n'
-                      '  }'
-                  )
-                  nan_helper = (
-                      '\n#include <initializer_list>\n'
-                      '#include <unordered_map>\n\n'
-                      'namespace {\n'
-                      'bool Fc3NanGuardEnabled() noexcept {\n'
-                      '  static const bool enabled = []() {\n'
-                      '    const char* e = std::getenv("FC3_NAN_GUARD");\n'
-                      '    if (!e || !*e) return true;\n'
-                      '    return e[0] != \'0\';\n'
-                      '  }();\n'
-                      '  return enabled;\n'
                       '}\n\n'
                       'bool InjectFc3PixelNanGuardSpirv(const uint32_t* words, size_t word_count,\n'
+                      '                                 int mode,\n'
                       '                                 std::vector<uint32_t>& out,\n'
                       '                                 uint32_t& guarded_stores) {\n'
                       '  guarded_stores = 0;\n'
-                      '  if (!words || word_count < 6 || words[0] != 0x07230203u) return false;\n'
+                      '  if (mode <= 0 || !words || word_count < 6 || words[0] != 0x07230203u) return false;\n'
                       '  uint32_t next_id = words[3];\n'
                       '  if (next_id == 0 || next_id > (1u << 22)) return false;\n'
                       '  uint32_t type_bool = 0, type_u32 = 0, type_f32 = 0;\n'
@@ -5760,7 +5752,7 @@ jobs:
                       '  }\n'
                       '  if (store_count == 0u) return false;\n'
                       '  std::vector<uint32_t> decls;\n'
-                      '  decls.reserve(64);\n'
+                      '  decls.reserve(80);\n'
                       '  auto emit_op = [](std::vector<uint32_t>& dst, uint16_t op, std::initializer_list<uint32_t> ops) {\n'
                       '    dst.push_back((static_cast<uint32_t>(ops.size() + 1u) << 16) | static_cast<uint32_t>(op));\n'
                       '    for (uint32_t w : ops) dst.push_back(w);\n'
@@ -5779,8 +5771,11 @@ jobs:
                       '  emit_op(decls, 43u, {type_u32, c_u32_mask, 0x7F800000u});\n'
                       '  const uint32_t c_u32_zero = next_id++;\n'
                       '  emit_op(decls, 43u, {type_u32, c_u32_zero, 0u});\n'
+                      '  const uint32_t c_u32_sign = (mode >= 2) ? (next_id++) : 0u;\n'
+                      '  if (mode >= 2) emit_op(decls, 43u, {type_u32, c_u32_sign, 0x80000000u});\n'
                       '  uint32_t c_mask[5] = {0, c_u32_mask, 0, 0, 0};\n'
                       '  uint32_t c_zero[5] = {0, c_u32_zero, 0, 0, 0};\n'
+                      '  uint32_t c_sign[5] = {0, c_u32_sign, 0, 0, 0};\n'
                       '  for (uint32_t cc = 2u; cc <= 4u; ++cc) {\n'
                       '    if (!need_width[cc]) continue;\n'
                       '    c_mask[cc] = next_id++;\n'
@@ -5791,9 +5786,15 @@ jobs:
                       '    decls.push_back(((3u + cc) << 16) | 44u);\n'
                       '    decls.push_back(u_ty[cc]); decls.push_back(c_zero[cc]);\n'
                       '    for (uint32_t k = 0; k < cc; ++k) decls.push_back(c_u32_zero);\n'
+                      '    if (mode >= 2) {\n'
+                      '      c_sign[cc] = next_id++;\n'
+                      '      decls.push_back(((3u + cc) << 16) | 44u);\n'
+                      '      decls.push_back(u_ty[cc]); decls.push_back(c_sign[cc]);\n'
+                      '      for (uint32_t k = 0; k < cc; ++k) decls.push_back(c_u32_sign);\n'
+                      '    }\n'
                       '  }\n'
                       '  out.clear();\n'
-                      '  out.reserve(word_count + decls.size() + store_count * 24u);\n'
+                      '  out.reserve(word_count + decls.size() + store_count * 36u);\n'
                       '  out.insert(out.end(), words, words + first_func_pos);\n'
                       '  out.insert(out.end(), decls.begin(), decls.end());\n'
                       '  pos = first_func_pos;\n'
@@ -5806,11 +5807,20 @@ jobs:
                       '      if (it != out_ptr_width.end()) {\n'
                       '        const uint32_t w = it->second;\n'
                       '        const uint32_t obj = words[pos + 2];\n'
-                      '        const uint32_t u_val = next_id++, u_exp = next_id++, b_fin = next_id++, u_cln = next_id++, f_cln = next_id++;\n'
+                      '        const uint32_t u_val = next_id++, u_exp = next_id++, b_fin = next_id++;\n'
                       '        emit_op(out, 124u, {u_ty[w], u_val, obj});\n'
                       '        emit_op(out, 199u, {u_ty[w], u_exp, u_val, c_mask[w]});\n'
                       '        emit_op(out, 171u, {b_ty[w], b_fin, u_exp, c_mask[w]});\n'
-                      '        emit_op(out, 169u, {u_ty[w], u_cln, b_fin, u_val, c_zero[w]});\n'
+                      '        uint32_t b_keep = b_fin;\n'
+                      '        if (mode >= 2) {\n'
+                      '          const uint32_t u_sgn = next_id++, b_pos = next_id++, b_and = next_id++;\n'
+                      '          emit_op(out, 199u, {u_ty[w], u_sgn, u_val, c_sign[w]});\n'
+                      '          emit_op(out, 170u, {b_ty[w], b_pos, u_sgn, c_zero[w]});\n'
+                      '          emit_op(out, 167u, {b_ty[w], b_and, b_fin, b_pos});\n'
+                      '          b_keep = b_and;\n'
+                      '        }\n'
+                      '        const uint32_t u_cln = next_id++, f_cln = next_id++;\n'
+                      '        emit_op(out, 169u, {u_ty[w], u_cln, b_keep, u_val, c_zero[w]});\n'
                       '        emit_op(out, 124u, {f_ty[w], f_cln, u_cln});\n'
                       '        out.push_back(inst);\n'
                       '        out.push_back(words[pos + 1]);\n'
@@ -5830,68 +5840,69 @@ jobs:
                       '}  // namespace\n'
                   )
                   replacement_call = (
-                      '  const uint32_t* spv_words = reinterpret_cast<const uint32_t*>(spirv.data());\n'
-                      '  const size_t spv_count = spirv.size() / sizeof(uint32_t);\n'
+                      f'  const uint32_t* spv_words = {arg_ptr};\n'
+                      f'  const size_t spv_count = {arg_cnt};\n'
                       '  std::vector<uint32_t> fp16_spv;\n'
                       '  std::vector<uint32_t> nan_spv;\n'
                       '  uint32_t fp16_ops = 0;\n'
                       '  uint32_t nan_stores = 0;\n'
                       '  bool used_fp16 = false;\n'
                       '  bool used_nan = false;\n'
+                      '  const int nan_mode = Fc3NanGuardMode();\n'
                       '  const uint32_t* active_words = spv_words;\n'
                       '  size_t active_count = spv_count;\n'
-                      '  if (shader().type() == xenos::ShaderType::kPixel && !IsTessellationDomain()) {\n'
+                      '  const bool is_ps = (shader().type() == xenos::ShaderType::kPixel && !IsTessellationDomain());\n'
+                      '  static std::atomic<uint32_t> s_ps_total{0}, s_nan_ok{0}, s_nan_skip{0}, s_nan_fail{0};\n'
+                      '  static std::atomic<uint64_t> s_nan_stores_total{0};\n'
+                      '  if (is_ps) {\n'
+                      '    s_ps_total.fetch_add(1, std::memory_order_relaxed);\n'
                       '    if (Fc3Fp16PsEnabled() &&\n'
                       '        InjectFc3PixelFp16Spirv(active_words, active_count, fp16_spv, fp16_ops)) {\n'
                       '      used_fp16 = true;\n'
                       '      active_words = fp16_spv.data();\n'
                       '      active_count = fp16_spv.size();\n'
                       '    }\n'
-                      '    if (Fc3NanGuardEnabled() &&\n'
-                      '        InjectFc3PixelNanGuardSpirv(active_words, active_count, nan_spv, nan_stores)) {\n'
-                      '      used_nan = true;\n'
-                      '      active_words = nan_spv.data();\n'
-                      '      active_count = nan_spv.size();\n'
+                      '    if (nan_mode > 0) {\n'
+                      '      if (InjectFc3PixelNanGuardSpirv(active_words, active_count, nan_mode, nan_spv, nan_stores)) {\n'
+                      '        used_nan = true;\n'
+                      '        active_words = nan_spv.data();\n'
+                      '        active_count = nan_spv.size();\n'
+                      '      } else {\n'
+                      '        s_nan_skip.fetch_add(1, std::memory_order_relaxed);\n'
+                      '      }\n'
                       '    }\n'
                       '  }\n'
-                      '  spirv2air::Result result = spirv2air::translate(active_words, active_count, options);\n'
-                      '  if ((used_fp16 || used_nan) && !result.ok()) {\n'
-                      '    static std::atomic<uint32_t> s_mod_fail{0};\n'
-                      '    if (s_mod_fail.fetch_add(1, std::memory_order_relaxed) < 8u) {\n'
-                      '      XELOGW("FC3 SPIR-V pass fallback (fp16={}, nan={}) -> using unmodified SPIR-V", used_fp16, used_nan);\n'
+                      f'  spirv2air::Result {res_var} = spirv2air::translate(active_words, active_count, {arg_opt});\n'
+                      f'  if ((used_fp16 || used_nan) && !{res_var}.ok()) {{\n'
+                      '    const uint32_t fn = s_nan_fail.fetch_add(1, std::memory_order_relaxed) + 1u;\n'
+                      '    if (fn <= 8u || (fn % 50u) == 0u) {\n'
+                      '      char _fb[192];\n'
+                      '      std::snprintf(_fb, sizeof(_fb), "[FC3-NAN-GUARD FALLBACK #%u] mode=%d fp16=%d nan=%d words=%zu stores=%u -> reverted to orig SPIR-V",\n'
+                      '                    fn, nan_mode, used_fp16 ? 1 : 0, used_nan ? 1 : 0, spv_count, nan_stores);\n'
+                      '      Fc3ShaderLogFaults(_fb);\n'
                       '    }\n'
                       '    used_fp16 = false;\n'
                       '    used_nan = false;\n'
-                      '    result = spirv2air::translate(spv_words, spv_count, options);\n'
-                      '  } else {\n'
-                      '    if (used_fp16) {\n'
-                      '      static std::atomic<uint32_t> s_fp16_ok{0};\n'
-                      '      static std::atomic<uint64_t> s_fp16_ops_total{0};\n'
-                      '      const uint32_t n = s_fp16_ok.fetch_add(1, std::memory_order_relaxed) + 1;\n'
-                      '      [[maybe_unused]] const uint64_t ops_sum =\n'
-                      '          s_fp16_ops_total.fetch_add(fp16_ops, std::memory_order_relaxed) + fp16_ops;\n'
-                      '      if (n == 1 || (n % 50) == 0) {\n'
-                      '        XELOGI("FC3 A19 FP16: {} pixel shaders accelerated ({} SSA ops in half)", n, ops_sum);\n'
-                      '      }\n'
-                      '    }\n'
-                      '    if (used_nan) {\n'
-                      '      static std::atomic<uint32_t> s_nan_ok{0};\n'
-                      '      static std::atomic<uint64_t> s_nan_stores_total{0};\n'
-                      '      const uint32_t n = s_nan_ok.fetch_add(1, std::memory_order_relaxed) + 1;\n'
-                      '      [[maybe_unused]] const uint64_t st_sum =\n'
-                      '          s_nan_stores_total.fetch_add(nan_stores, std::memory_order_relaxed) + nan_stores;\n'
-                      '      if (n == 1 || (n % 50) == 0) {\n'
-                      '        XELOGI("FC3 A19 NaN-Guard: {} pixel shaders protected ({} Output OpStores guarded)", n, st_sum);\n'
-                      '      }\n'
+                      f'    {res_var} = spirv2air::translate(spv_words, spv_count, {arg_opt});\n'
+                      '  } else if (used_nan) {\n'
+                      '    const uint32_t n = s_nan_ok.fetch_add(1, std::memory_order_relaxed) + 1u;\n'
+                      '    const uint64_t st_sum = s_nan_stores_total.fetch_add(nan_stores, std::memory_order_relaxed) + nan_stores;\n'
+                      '    if (n == 1u || n == 25u || n == 100u || (n % 200u) == 0u) {\n'
+                      '      char _gb[192];\n'
+                      '      std::snprintf(_gb, sizeof(_gb), "[FC3-NAN-GUARD] mode=%d ok=%u/%u skip=%u fail=%u stores=%llu",\n'
+                      '                    nan_mode, n, s_ps_total.load(std::memory_order_relaxed),\n'
+                      '                    s_nan_skip.load(std::memory_order_relaxed), s_nan_fail.load(std::memory_order_relaxed),\n'
+                      '                    static_cast<unsigned long long>(st_sum));\n'
+                      '      Fc3ShaderLogFaults(_gb);\n'
                       '    }\n'
                       '  }'
                   )
                   assert '#include "spirv2air.h"' in ms_txt
-                  ms_new = ms_txt.replace('#include "spirv2air.h"', '#include "spirv2air.h"' + fp16_helper + nan_helper, 1)
-                  ms_new = ms_new.replace(target_call, replacement_call, 1)
+                  ms_new = ms_txt[:m_tr.start()] + replacement_call + ms_txt[m_tr.end():]
+                  ms_new = ms_new.replace('#include "spirv2air.h"', '#include "spirv2air.h"' + fp16_helper, 1)
                   with open(ms_path, "w", encoding="utf-8") as f:
                       f.write(ms_new)
-                  opt_lines.append("[PATCH-FP16+NAN] Injected SPIR-V RelaxedPrecision + Pixel Output NaN/Inf Sanitizer into metal_shader.cc\n")
+                  opt_lines.append(f"[PATCH-FP16+NAN] Injected verified SPIR-V RelaxedPrecision + NaN/Inf/Neg Guard into metal_shader.cc (res={res_var}, faults.log telemetry ON)\n")
 
           # 1-Pass 5-Tap half3 CAS в guest_output_bilinear — только при cas_sharpen=on (давал ореолы/шимер)
           ui_shader_dir = "deps/XeniOS/src/xenia/ui/shaders"
@@ -6417,7 +6428,7 @@ jobs:
         with:
           path: workspace/xenith/local/xenios-gpu/ios
           # поднимать версию при любой правке inline-патчей в этом yml
-          key: xenith-metal-driver-ios26-fc3-v17-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
+          key: xenith-metal-driver-ios26-fc3-v18-a19-${{ env.A19_CPU }}-ultra-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-${{ github.event.inputs.xenios_rev }}-lc-${{ hashFiles('workspace/xenith/metal-driver/**') }}
 
       - name: Restore ccache for Far Cry 3 C++ objects (45-sec incremental rebuilds!)
         if: ${{ github.event.inputs.build_mode != 'audit_only_1min' }}
@@ -6724,7 +6735,7 @@ jobs:
 
           (
             cd dist
-            zip -1 -r -y -q "FarCry3-iOS-A19-v31-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
+            zip -1 -r -y -q "FarCry3-iOS-A19-v32-${{ github.event.inputs.res_preset }}-${{ github.event.inputs.target_fps }}fps-fp16${{ github.event.inputs.fp16_ps }}-cas${{ github.event.inputs.cas_sharpen }}-unsigned.ipa" Payload
           )
           ls -lh dist/*.ipa
 
